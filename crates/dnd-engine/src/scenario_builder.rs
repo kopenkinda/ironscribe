@@ -611,7 +611,7 @@ pub(crate) fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, St
 }
 
 /// True when a DM-only secret (>= 12 chars, case-insensitive) appears verbatim in any intro.
-fn secret_leaks_into_intro<'a>(
+pub(crate) fn secret_leaks_into_intro<'a>(
     secrets: [&str; 2],
     intros: impl IntoIterator<Item = &'a str>,
 ) -> bool {
