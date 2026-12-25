@@ -1066,6 +1066,79 @@ fn deadline_line(counter: Option<&str>, window: &ActionWindow) -> String {
     }
 }
 
+/// Short outcome phrase for the finale summary block; unknown outcomes stay neutral.
+fn outcome_summary_line(outcome: &str) -> &'static str {
+    dnd_engine::storyteller::finale_outcome_line(outcome)
+}
+
+fn clamp_words_and_chars(text: &str, max_words: usize, max_chars: usize) -> String {
+    dnd_engine::storyteller::cap_words_and_chars(text, max_words, max_chars)
+}
+
+/// Build the first short finale summary block and optional absorbed cost line.
+/// Legacy completions without `finish_outcome` or `finale_summary` never invent
+/// victory, defeat, or an unconfirmed defeat reason.
+fn build_finale_summary_block(
+    res: &WindowResolution,
+    narration_sentences: &[String],
+    prioritized_changes: &[String],
+    clean_rolls: &[String],
+) -> (String, Option<String>) {
+    const MAX_BLOCK_WORDS: usize = 35;
+    const MAX_BLOCK_CHARS: usize = 220;
+
+    let block = if let Some(summary) = res
+        .finale_summary
+        .as_deref()
+        .map(normalize_ru_text)
+        .filter(|s| !s.is_empty())
+    {
+        clamp_words_and_chars(&summary, MAX_BLOCK_WORDS, MAX_BLOCK_CHARS)
+    } else if let Some(outcome) = res.finish_outcome.as_deref() {
+        outcome_summary_line(outcome).to_owned()
+    } else if let Some(first_sent) = narration_sentences
+        .first()
+        .map(|s| normalize_ru_text(s))
+        .filter(|s| !s.is_empty())
+    {
+        clamp_words_and_chars(&first_sent, MAX_BLOCK_WORDS, MAX_BLOCK_CHARS)
+    } else if let Some(fact) = prioritized_changes
+        .first()
+        .or_else(|| clean_rolls.first())
+        .map(|s| normalize_ru_text(s))
+        .filter(|s| !s.is_empty())
+    {
+        clamp_words_and_chars(&fact, MAX_BLOCK_WORDS, MAX_BLOCK_CHARS)
+    } else {
+        "История отряда подошла к концу.".to_owned()
+    };
+
+    let costly = matches!(
+        res.finish_outcome.as_deref(),
+        Some("pyrrhic" | "dark_twist" | "partial" | "retreat")
+    );
+    if costly {
+        let block_plain = strip_md_markers(&block);
+        let mentions_cost = prioritized_changes
+            .iter()
+            .any(|c| is_harm_or_cost_line(c) && block_plain.contains(strip_md_markers(c).trim()));
+        if !mentions_cost
+            && let Some(cost_raw) = prioritized_changes.iter().find(|c| is_harm_or_cost_line(c))
+        {
+            let cost = normalize_ru_text(cost_raw);
+            if !cost.is_empty() {
+                let merged = format!("{block} {cost}");
+                if count_prose_words(&merged) <= MAX_BLOCK_WORDS
+                    && merged.chars().count() <= MAX_BLOCK_CHARS
+                {
+                    return (merged, Some(cost_raw.clone()));
+                }
+            }
+        }
+    }
+    (block, None)
+}
+
 /// Render a resolved turn into a budget-enforced short HTML post with optional overflow journal.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -1107,6 +1180,31 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
             .is_some_and(|s| s.trim() == "Приключение завершено.")
     {
         narration_sentences.pop();
+    }
+    let (finale_block, absorbed_cost) = if kind == ShortPostKind::Finale {
+        build_finale_summary_block(
+            res,
+            &narration_sentences,
+            &prioritized_changes,
+            &clean_rolls,
+        )
+    } else {
+        (String::new(), None)
+    };
+    if kind == ShortPostKind::Finale {
+        let block_sentences: Vec<String> = split_sentences(&finale_block)
+            .iter()
+            .map(|s| strip_md_markers(s).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let block_plain = strip_md_markers(&finale_block).trim().to_owned();
+        narration_sentences.retain(|s| {
+            let plain = strip_md_markers(s);
+            let plain = plain.trim();
+            !plain.is_empty()
+                && !block_sentences.iter().any(|bs| bs == plain)
+                && !block_plain.starts_with(plain)
+        });
     }
     let extracted_question = if res.public_story.is_none()
         && matches!(
@@ -1177,10 +1275,17 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
                 select_sentences(&narration_sentences, word_budget)
             }
         }
+    } else if kind == ShortPostKind::Finale {
+        let epilogue_budget = BUDGET_FINALE_WORDS.saturating_sub(count_prose_words(&finale_block));
+        if epilogue_budget == 0 {
+            Vec::new()
+        } else {
+            select_sentences(&narration_sentences, epilogue_budget)
+        }
     } else {
         select_sentences(&narration_sentences, word_budget)
     };
-    if prose_sentences.is_empty() {
+    if prose_sentences.is_empty() && kind != ShortPostKind::Finale {
         prose_sentences.push(fallback_prose_from_facts(
             kind,
             &prioritized_changes,
@@ -1189,11 +1294,25 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     }
 
     let footer = build_footer_lines(kind, res, extracted_question.as_deref(), is_private);
+    let finale_prose = |sentences: &[String]| -> String {
+        if kind == ShortPostKind::Finale {
+            if sentences.is_empty() {
+                finale_block.clone()
+            } else {
+                format!("{finale_block}\n\n{}", sentences.join(" "))
+            }
+        } else {
+            sentences.join(" ")
+        }
+    };
     let mut full_details: Vec<String> = clean_rolls
         .iter()
         .map(|r| format!("<code>{}</code>", escape_html(r)))
         .collect();
     for change in &prioritized_changes {
+        if absorbed_cost.as_deref() == Some(change.as_str()) {
+            continue;
+        }
         full_details.push(escape_html(change));
     }
 
@@ -1202,16 +1321,17 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     let mut chosen_details = full_details.clone();
     let mut main_html = assemble_html(
         heading,
-        &prose_sentences.join(" "),
+        &finale_prose(&prose_sentences),
         &chosen_details,
         &footer,
     );
 
-    while count_visible_chars(&main_html) > char_budget && prose_sentences.len() > 1 {
+    let prose_floor = usize::from(kind != ShortPostKind::Finale);
+    while count_visible_chars(&main_html) > char_budget && prose_sentences.len() > prose_floor {
         prose_sentences.pop();
         main_html = assemble_html(
             heading,
-            &prose_sentences.join(" "),
+            &finale_prose(&prose_sentences),
             &chosen_details,
             &footer,
         );
@@ -1235,16 +1355,22 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
             let mut trial = kept.clone();
             trial.push(escaped.clone());
             trial.push(overflow_note.clone());
-            let mut html = assemble_html(heading, &prose_sentences.join(" "), &trial, &footer);
+            let mut html = assemble_html(heading, &finale_prose(&prose_sentences), &trial, &footer);
             if count_visible_chars(&html) > char_budget {
-                let short_fb = fallback_prose_from_facts(kind, &prioritized_changes, &clean_rolls);
-                html = assemble_html(heading, &short_fb, &trial, &footer);
-                if count_visible_chars(&html) <= char_budget {
-                    prose_sentences = vec![short_fb];
+                if kind == ShortPostKind::Finale {
+                    prose_sentences.clear();
+                    html = assemble_html(heading, &finale_prose(&prose_sentences), &trial, &footer);
                 } else {
-                    html = assemble_html(heading, "", &trial, &footer);
+                    let short_fb =
+                        fallback_prose_from_facts(kind, &prioritized_changes, &clean_rolls);
+                    html = assemble_html(heading, &short_fb, &trial, &footer);
                     if count_visible_chars(&html) <= char_budget {
-                        prose_sentences.clear();
+                        prose_sentences = vec![short_fb];
+                    } else {
+                        html = assemble_html(heading, "", &trial, &footer);
+                        if count_visible_chars(&html) <= char_budget {
+                            prose_sentences.clear();
+                        }
                     }
                 }
             }
@@ -1256,7 +1382,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         chosen_details = kept;
         main_html = assemble_html(
             heading,
-            &prose_sentences.join(" "),
+            &finale_prose(&prose_sentences),
             &chosen_details,
             &footer,
         );
@@ -1264,11 +1390,16 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
 
     // Final hard guard: never exceed visible_char_budget if a shorter complete fallback fits.
     if count_visible_chars(&main_html) > char_budget {
-        let short_fallback = fallback_prose_from_facts(kind, &prioritized_changes, &clean_rolls);
-        prose_sentences = vec![short_fallback];
+        if kind == ShortPostKind::Finale {
+            prose_sentences.clear();
+        } else {
+            let short_fallback =
+                fallback_prose_from_facts(kind, &prioritized_changes, &clean_rolls);
+            prose_sentences = vec![short_fallback];
+        }
         main_html = assemble_html(
             heading,
-            &prose_sentences.join(" "),
+            &finale_prose(&prose_sentences),
             &chosen_details,
             &footer,
         );
@@ -1277,14 +1408,19 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         chosen_details = vec!["Расчеты в ответе ниже.".to_owned()];
         main_html = assemble_html(
             heading,
-            &prose_sentences.join(" "),
+            &finale_prose(&prose_sentences),
             &chosen_details,
             &footer,
         );
     }
     if count_visible_chars(&main_html) > char_budget {
         prose_sentences.clear();
-        main_html = assemble_html(heading, "", &chosen_details, &footer);
+        main_html = assemble_html(
+            heading,
+            &finale_prose(&prose_sentences),
+            &chosen_details,
+            &footer,
+        );
     }
     // Optional discovery line: appended only if it fits; never shrinks the epilogue prose.
     if kind == ShortPostKind::Finale
@@ -1297,7 +1433,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         with_hint.push("Жестче: «Мрачный» / «Без пощады» в /new_oneshot.".to_owned());
         let candidate = assemble_html(
             heading,
-            &prose_sentences.join(" "),
+            &finale_prose(&prose_sentences),
             &chosen_details,
             &with_hint,
         );
@@ -1307,7 +1443,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     }
 
     let journal_html = overflow.then(|| build_journal_html(&clean_rolls, &prioritized_changes));
-    let prose_text = prose_sentences.join(" ");
+    let prose_text = finale_prose(&prose_sentences);
     let prose_words = count_prose_words(&prose_text);
     let visible_chars = count_visible_chars(&main_html);
     let _ = utf16_len(&main_html);
@@ -1892,6 +2028,162 @@ pub async fn handle_details_callback(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn opus_71_regressions_multiline_dedup_and_normalized_render() {
+        let mut res = base_resolution();
+        res.is_campaign_finished = true;
+        res.next_window = None;
+        res.finish_outcome = Some("victory".to_owned());
+        res.finale_summary = Some("Отряд удержал мост. Враг отступил.".to_owned());
+        res.public_story = Some(dnd_engine::storyteller::PublicStory {
+            lines: vec![
+                "Отряд удержал мост.".to_owned(),
+                "Враг отступил.".to_owned(),
+                "Настало утро.".to_owned(),
+            ],
+            action_labels: Vec::new(),
+            mechanics: Vec::new(),
+        });
+        let post = render_short_resolution(&res, false);
+        assert_eq!(post.main_html.matches("Отряд удержал мост.").count(), 1);
+        assert_eq!(post.main_html.matches("Враг отступил.").count(), 1);
+        assert!(post.main_html.contains("Настало утро."));
+        assert!(post.prose_words <= 60, "{}", post.prose_words);
+
+        let mut full_res = base_resolution();
+        full_res.is_campaign_finished = true;
+        full_res.next_window = None;
+        full_res.finish_outcome = Some("victory".to_owned());
+        full_res.finale_summary = Some("Отряд удержал мост \u{2014} на рассвете.".to_owned());
+        full_res.narration = "Отряд удержал мост, на рассвете. Город спасен.".to_owned();
+        let joined = crate::render::format_resolution_chunks(&full_res, false).join("\n\n");
+        assert_eq!(joined.matches("Отряд удержал мост").count(), 1, "{joined}");
+        assert_clean_ru_typography(&joined);
+    }
+    #[test]
+    fn finale_all_seven_outcomes_show_summary_first_without_prompts() {
+        let outcomes = [
+            (
+                "victory",
+                "Отряд Гвен разбил печать культа, цель достигнута, город спасен.",
+            ),
+            (
+                "pyrrhic",
+                "Отряд Гвен сорвал ритуал культа, цель достигнута, Бран тяжело ранен.",
+            ),
+            (
+                "dark_twist",
+                "Отряд Гвен пощадил жреца культа, цель оборачивается угрозой, тень растет.",
+            ),
+            (
+                "partial",
+                "Отряд Гвен отбил набег культа, цель достигнута наполовину, мост удержан.",
+            ),
+            (
+                "retreat",
+                "Отряд Гвен отступил от культа, цель упущена, знамя утеряно.",
+            ),
+            (
+                "defeat",
+                "Отряд Гвен проиграл схватку культу, цель упущена, цитадель пала.",
+            ),
+            (
+                "tpk",
+                "Отряд Гвен пал в схватке с культом, цель упущена, вся партия мертва.",
+            ),
+        ];
+        for (outcome, summary) in outcomes {
+            let mut res = base_resolution();
+            res.is_campaign_finished = true;
+            res.next_window = None;
+            res.finish_outcome = Some(outcome.to_string());
+            res.finale_summary = Some(summary.to_string());
+            res.public_story = None;
+            res.narration = "Эпилог тихо смыкается над руинами.".to_string();
+            res.state_changes = vec![];
+            let post = render_short_resolution(&res, false);
+            assert_eq!(post.kind, ShortPostKind::Finale);
+            let lead = post.main_html.split("\n\n").nth(1).expect("summary leads");
+            let lead_text = decode_visible_text(lead);
+            assert!(lead_text.contains(summary), "{summary} || {lead_text}");
+            assert!(post.prose_words <= 60, "{}", post.prose_words);
+            assert!(post.visible_chars <= 700, "{}", post.visible_chars);
+            assert!(post.main_html.contains("/export"), "{}", post.main_html);
+            for banned in [
+                "Что делаете?",
+                "Ответьте на этот пост.",
+                "Напишите действие.",
+            ] {
+                assert!(!post.main_html.contains(banned), "{banned}");
+            }
+            assert_clean_ru_typography(&post.main_html);
+        }
+
+        for outcome in ["pyrrhic", "dark_twist", "partial", "retreat"] {
+            let mut res = base_resolution();
+            res.is_campaign_finished = true;
+            res.next_window = None;
+            res.finish_outcome = Some(outcome.to_string());
+            res.finale_summary = None;
+            res.public_story = None;
+            res.narration = "Пыль оседает в тихом замке.".to_string();
+            res.state_changes = vec!["Бран потерял 4 HP.".to_string()];
+            let post = render_short_resolution(&res, false);
+            assert_eq!(
+                post.main_html.matches("Бран потерял 4 HP").count(),
+                1,
+                "{outcome}: {}",
+                post.main_html
+            );
+        }
+    }
+
+    #[test]
+    fn finale_legacy_completion_idempotent_redelivery_and_active_turn_unchanged() {
+        let mut res = base_resolution();
+        res.is_campaign_finished = true;
+        res.next_window = None;
+        res.finish_outcome = None;
+        res.finale_summary = None;
+        res.public_story = None;
+        res.narration = "Мост устоял до рассвета.".to_string();
+        res.state_changes = vec!["Потрачен 1 факел.".to_string()];
+
+        let post = render_short_resolution(&res, false);
+        let lower = post.main_html.to_lowercase();
+        assert!(!lower.contains("побед"), "{}", post.main_html);
+        assert!(!lower.contains("поражен"), "{}", post.main_html);
+        assert!(post.main_html.contains("Мост устоял до рассвета."));
+        assert_eq!(post.main_html.matches("Приключение завершено").count(), 1);
+
+        let replay: WindowResolution =
+            serde_json::from_value(serde_json::to_value(&res).unwrap()).unwrap();
+        let replayed = render_short_resolution(&replay, false);
+        assert_eq!(replayed.main_html, post.main_html);
+
+        let summary = "Отряд закрепил ворота цитадели до рассвета.";
+        let mut res2 = base_resolution();
+        res2.is_campaign_finished = true;
+        res2.next_window = None;
+        res2.finish_outcome = Some("victory".to_string());
+        res2.finale_summary = Some(summary.to_string());
+        res2.public_story = None;
+        res2.narration = format!("{summary} Факелы догорают у ворот.");
+        let joined = crate::render::format_resolution_chunks(&res2, false).join("\n\n");
+        assert_eq!(joined.matches(summary).count(), 1, "{joined}");
+        assert!(!joined.contains("\n\n\n"), "{joined}");
+
+        let mut res3 = base_resolution();
+        res3.is_campaign_finished = false;
+        res3.next_window = Some(sample_window(WindowKind::Action, None));
+        res3.finish_outcome = None;
+        res3.finale_summary = None;
+        res3.public_story = None;
+        res3.narration = "Мост устоял до рассвета.".to_string();
+        let joined_active = crate::render::format_resolution_chunks(&res3, false).join("\n\n");
+        assert!(joined_active.contains("Что делаете?"), "{joined_active}");
+        assert!(joined_active.contains("Мост устоял до рассвета."));
+    }
+    #[test]
     fn opus_72_regressions_bold_sentences_questions_splits_and_resolution_blanks() {
         // F1: terminal punctuation inside bold splits cleanly.
         let (sentences, tail) = split_normalized_sentences("**Мост рухнул.** Огр ревет.");
@@ -2100,11 +2392,15 @@ mod tests {
         fin.narration =
             "Первый удар. Второй блок. Третий размен. Четвертый шаг. Пятый итог.".to_string();
         let fin_post = render_short_resolution(&fin, false);
-        let fin_lead = fin_post.main_html.split("\n\n").nth(1).unwrap();
-        let fin_sentences = split_sentences(&decode_visible_text(fin_lead));
-        assert!(fin_sentences.len() > 2, "{fin_lead}");
-        let fin_words: usize = fin_sentences.iter().map(|s| count_prose_words(s)).sum();
-        assert!(fin_words <= 60, "{fin_words}");
+        let fin_blocks: Vec<&str> = fin_post.main_html.split("\n\n").collect();
+        let fin_body = format!(
+            "{} {}",
+            decode_visible_text(fin_blocks[1]),
+            decode_visible_text(fin_blocks[2])
+        );
+        let fin_sentences = split_sentences(&fin_body);
+        assert!(fin_sentences.len() > 2, "{fin_body}");
+        assert!(fin_post.prose_words <= 60, "{}", fin_post.prose_words);
 
         let mut loc = base_resolution();
         loc.public_story = None;
@@ -2239,6 +2535,7 @@ mod tests {
             public_story: None,
             card_version: 0,
             finish_outcome: None,
+            finale_summary: None,
             campaign_tone: CampaignTone::Classic,
         }
     }

@@ -927,11 +927,21 @@ fn collapse_blank_lines(input: &str) -> String {
 }
 
 /// Build HTML-safe, UTF-16-bounded message chunks for a resolved turn.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool) -> Vec<String> {
     let heading = if res.is_campaign_finished {
         finale_heading_html(res.finish_outcome.as_deref())
     } else {
         "<b>Итог хода</b>"
+    };
+    let finale_summary_raw: Option<String> = if res.is_campaign_finished {
+        res.finale_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
     };
     let narration_chunks = render_dm_html_chunks(
         without_turn_invitation(&res.narration),
@@ -939,8 +949,8 @@ pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool)
     );
 
     let mut blocks: Vec<String> = Vec::new();
-    if narration_chunks.is_empty() {
-        blocks.push(heading.to_owned());
+    let narration_body = if narration_chunks.is_empty() {
+        None
     } else {
         let mut narration = String::new();
         for chunk in &narration_chunks {
@@ -949,7 +959,30 @@ pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool)
             }
             narration.push_str(&collapse_blank_lines(chunk));
         }
-        blocks.push(format!("{heading}\n\n{narration}"));
+        Some(narration)
+    };
+    if let Some(summary_raw) = finale_summary_raw {
+        let summary_norm = crate::short_post::normalize_ru_text(&summary_raw);
+        let raw_trimmed =
+            crate::short_post::normalize_ru_text(&res.narration.trim().replace("**", ""));
+        let summary_plain = crate::short_post::normalize_ru_text(&summary_norm.replace("**", ""));
+        let duplicate = raw_trimmed.starts_with(summary_plain.trim());
+        if duplicate {
+            if let Some(body) = narration_body {
+                blocks.push(format!("{heading}\n\n{body}"));
+            } else {
+                blocks.push(format!("{heading}\n\n{}", escape_html(&summary_norm)));
+            }
+        } else {
+            blocks.push(format!("{heading}\n\n{}", escape_html(&summary_norm)));
+            if let Some(body) = narration_body {
+                blocks.push(body);
+            }
+        }
+    } else if let Some(body) = narration_body {
+        blocks.push(format!("{heading}\n\n{body}"));
+    } else {
+        blocks.push(heading.to_owned());
     }
 
     if let Some(intro) = res.next_scene_intro.as_deref() {

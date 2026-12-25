@@ -39,6 +39,73 @@ pub const fn prose_words(kind: PrimaryPostKind) -> usize {
     }
 }
 
+/// Normalize Russian finale typography: `ё`/`Ё`, narrow no-break space, em-dashes, trim.
+#[must_use]
+pub fn normalize_ru_summary(input: &str) -> String {
+    input
+        .replace('\u{0451}', "е")
+        .replace('\u{0401}', "Е")
+        .replace('\u{202f}', " ")
+        .replace(" \u{2014} ", ", ")
+        .replace("\u{2014} ", ", ")
+        .replace(" \u{2014}", ",")
+        .replace('\u{2014}', ", ")
+        .trim()
+        .to_owned()
+}
+
+/// Cap text to `max_words` words and `max_chars` chars on a word boundary with `…`.
+#[must_use]
+pub fn cap_words_and_chars(text: &str, max_words: usize, max_chars: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let truncated_by_words = words.len() > max_words;
+    let joined = if truncated_by_words {
+        words[..max_words].join(" ")
+    } else {
+        words.join(" ")
+    };
+    if !truncated_by_words && joined.chars().count() <= max_chars {
+        return joined;
+    }
+    if truncated_by_words && joined.chars().count() < max_chars {
+        let mut out = joined;
+        out.push('…');
+        return out;
+    }
+    let budget = max_chars.saturating_sub(1);
+    let mut out_words: Vec<&str> = Vec::new();
+    let mut len = 0usize;
+    for word in joined.split_whitespace() {
+        let extra = usize::from(!out_words.is_empty());
+        if len + extra + word.chars().count() > budget {
+            break;
+        }
+        len += extra + word.chars().count();
+        out_words.push(word);
+    }
+    if out_words.is_empty() {
+        return joined.chars().take(max_chars).collect();
+    }
+    let mut out = out_words.join(" ");
+    out.push('…');
+    out
+}
+
+/// Short outcome phrase for the finale summary block; unknown outcomes stay neutral.
+#[must_use]
+pub fn finale_outcome_line(outcome: &str) -> &'static str {
+    match outcome {
+        "victory" => "Отряд добился победы.",
+        "pyrrhic" => "Отряд достиг цели высокой ценой.",
+        "dark_twist" => "Цель обернулась мрачной развязкой.",
+        "partial" => "Конфликт завершился частичным исходом.",
+        "retreat" => "Отряд отступил.",
+        "defeat" => "Отряд потерпел поражение.",
+        "tpk" => "Вся партия погибла.",
+        _ => "История отряда подошла к концу.",
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct Fact {
     text: String,
@@ -300,29 +367,41 @@ pub(crate) fn from_turn(
         );
         required_event_idx = required_event_idx.map(|i| i + 1);
     }
-    let leading = match (kind, result.finish_outcome.as_deref()) {
-        (PrimaryPostKind::Finale, Some("victory")) => Some("Отряд добился победы."),
-        (PrimaryPostKind::Finale, Some("pyrrhic")) => Some("Отряд победил высокой ценой."),
-        (PrimaryPostKind::Finale, Some("tpk")) => Some("Вся партия погибла."),
-        (PrimaryPostKind::Finale, Some("defeat")) => Some("Отряд потерпел поражение."),
-        (PrimaryPostKind::Finale, Some("retreat")) => Some("Отряд отступил."),
-        (PrimaryPostKind::Finale, _) => Some("Приключение завершилось."),
+    let finale_text: Option<String> = if kind == PrimaryPostKind::Finale {
+        result
+            .finale_summary
+            .as_deref()
+            .or_else(|| {
+                events.iter().rev().find_map(|(ev, _)| match ev {
+                    GameEvent::CampaignFinished { summary, .. } => Some(summary.as_str()),
+                    _ => None,
+                })
+            })
+            .map(normalize_ru_summary)
+            .filter(|text| !text.is_empty())
+            .map(|text| cap_words_and_chars(&text, 35, 220))
+    } else {
+        None
+    };
+    let leading: Option<String> = match (kind, result.finish_outcome.as_deref()) {
+        (PrimaryPostKind::Finale, _) => match finale_text {
+            Some(text) => Some(text),
+            None => match result.finish_outcome.as_deref() {
+                Some(outcome) => Some(finale_outcome_line(outcome).to_owned()),
+                _ if facts.is_empty() => Some("История отряда подошла к концу.".to_owned()),
+                _ => None,
+            },
+        },
         (PrimaryPostKind::Rest, _) if result.next_window.is_none() => {
-            Some("Приключение поставлено на паузу.")
+            Some("Приключение поставлено на паузу.".to_owned())
         }
         _ if facts.is_empty() && !result.roll_summaries.is_empty() => {
-            Some("Итоги действий определились по броскам.")
+            Some("Итоги действий определились по броскам.".to_owned())
         }
         _ => None,
     };
     if let Some(text) = leading {
-        facts.insert(
-            0,
-            Fact {
-                text: text.to_owned(),
-                actor: None,
-            },
-        );
+        facts.insert(0, Fact { text, actor: None });
         required_event_idx = required_event_idx.map(|i| i + 1);
     }
     let setting_fact = result

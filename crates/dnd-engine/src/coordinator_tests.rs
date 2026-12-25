@@ -3151,3 +3151,241 @@ async fn turn_resolution_persists_public_turn_record_without_gm_secrets() {
     assert_eq!(replay.public_story.as_ref(), Some(&story));
     assert_eq!(replay.narration, res.narration);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn finale_pyrrhic_records_downed_hero_skips_paused_and_roundtrips_outbox() {
+    let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+    storage.migrate().await.unwrap();
+    let scenario = starter_oneshot_ashen_dawn();
+    let dm_text = "Ночь оседает пеплом на руины храма.";
+    let llm = Arc::new(MockLlmProvider::new(vec![
+        resp_tools(vec![
+            tool_call("hp1", "change_hp", json!({ "user": 2, "delta": -50 })),
+            tool_call(
+                "fin1",
+                "finish_campaign",
+                json!({
+                    "outcome": "pyrrhic",
+                    "summary": "Торин разбил печать культа и сорвал ритуал, заплатив тяжелой раной союзника."
+                }),
+            ),
+        ]),
+        resp_text(dm_text),
+    ]));
+    let coordinator = TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario);
+
+    let (camp, _) = coordinator
+        .start_oneshot(-9352, None, UserId(1), WindowPreset::Standard12h, 1_000)
+        .await
+        .unwrap();
+    let downed = coordinator
+        .join_with_pregen(&camp.id, UserId(2), PregenArchetype::Cleric)
+        .await
+        .unwrap();
+    let paused = coordinator
+        .join_with_pregen(&camp.id, UserId(3), PregenArchetype::Rogue)
+        .await
+        .unwrap();
+    coordinator
+        .pause_player(&camp.id, paused.owner)
+        .await
+        .unwrap();
+
+    let mut w = storage.get_open_window(&camp.id).await.unwrap().unwrap();
+    w.scene_id = "finale".into();
+    w.record_action(
+        UserId(1),
+        "Разбиваю печать культа первым ударом.".into(),
+        10,
+        None,
+    )
+    .unwrap();
+    w.mark_ready(UserId(1)).unwrap();
+    storage.upsert_window(&w).await.unwrap();
+
+    let res = coordinator
+        .close_and_resolve_window_for(&camp.id, &w.id, 2_000)
+        .await
+        .unwrap();
+
+    assert!(res.is_campaign_finished);
+    assert_eq!(res.finish_outcome.as_deref(), Some("pyrrhic"));
+    let summary = res.finale_summary.clone().expect("finale_summary");
+    assert!(summary.contains("печать культа"), "{summary}");
+    assert!(summary.contains(downed.name.as_str()), "{summary}");
+    assert!(summary.contains("0 HP"), "{summary}");
+    assert!(!summary.contains(paused.name.as_str()), "{summary}");
+
+    let rec_id = res.turn_record_id.as_deref().expect("turn_record_id");
+    let rec = storage
+        .get_turn_record(rec_id)
+        .await
+        .unwrap()
+        .expect("turn record");
+    assert!(rec.public_narration.contains(dm_text));
+
+    let delivery = storage
+        .list_due_deliveries(200_000, 10, 10)
+        .await
+        .unwrap()
+        .pop()
+        .expect("pending delivery");
+    let replay: WindowResolution = serde_json::from_value(delivery.payload_json).unwrap();
+    assert_eq!(replay.finale_summary, res.finale_summary);
+    assert_eq!(replay.finish_outcome, res.finish_outcome);
+    assert_eq!(replay.narration, res.narration);
+    assert_eq!(replay.public_story, res.public_story);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn finale_all_heroes_down_overrides_contradictory_victory_summary() {
+    for (chat_id, tone, forced) in [
+        (-9353, dnd_domain::model::CampaignTone::Classic, "defeat"),
+        (-9354, dnd_domain::model::CampaignTone::Brutal, "tpk"),
+    ] {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let scenario = starter_oneshot_ashen_dawn();
+        let llm = Arc::new(MockLlmProvider::new(vec![
+            resp_tools(vec![
+                tool_call(
+                    "fin1",
+                    "finish_campaign",
+                    json!({
+                        "outcome": "victory",
+                        "summary": "Отряд триумфально победил культ."
+                    }),
+                ),
+                tool_call("hp1", "change_hp", json!({ "user": 1, "delta": -100 })),
+            ]),
+            resp_text("Пепел оседает на остывшем алтаре."),
+        ]));
+        let coordinator = TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario);
+
+        let (camp, _) = coordinator
+            .start_oneshot(chat_id, None, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+        let mut fresh = storage
+            .get_campaign(&camp.id)
+            .await
+            .unwrap()
+            .expect("campaign");
+        fresh.settings.tone = tone;
+        storage.upsert_campaign(&fresh).await.unwrap();
+
+        let mut w = storage.get_open_window(&camp.id).await.unwrap().unwrap();
+        w.scene_id = "finale".into();
+        w.record_action(
+            UserId(1),
+            "Держу печать до последнего вдоха.".into(),
+            10,
+            None,
+        )
+        .unwrap();
+        w.mark_ready(UserId(1)).unwrap();
+        storage.upsert_window(&w).await.unwrap();
+
+        let res = coordinator
+            .close_and_resolve_window_for(&camp.id, &w.id, 2_000)
+            .await
+            .unwrap();
+
+        assert!(res.is_campaign_finished);
+        assert_eq!(res.finish_outcome.as_deref(), Some(forced));
+        let summary = res.finale_summary.clone().expect("finale_summary");
+        assert!(summary.contains("0 HP"), "{summary}");
+
+        let mut checked: Vec<String> = vec![summary];
+        if let Some(story) = res.public_story.as_ref() {
+            checked.extend(story.lines.iter().cloned());
+            checked.extend(story.mechanics.iter().cloned());
+        }
+        if let Some(ep) = res.summary.as_ref() {
+            for entry in &ep.entries {
+                checked.push(entry.text.clone());
+            }
+        }
+        for text in &checked {
+            assert!(!text.contains("триумфально победил"), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn finale_opus_71_reserves_downed_note_checks_all_outcomes_and_secret_leak() {
+    let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+    storage.migrate().await.unwrap();
+    let scenario = starter_oneshot_ashen_dawn();
+    let llm = Arc::new(MockLlmProvider::new(Vec::new()));
+    let coordinator = TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario);
+    let (camp, _) = coordinator
+        .start_oneshot(-9355, None, UserId(1), WindowPreset::Standard12h, 1_000)
+        .await
+        .unwrap();
+    let mut sheet = storage
+        .list_characters(&camp.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    sheet.name = "Ф\u{0451}дор".to_owned();
+    let mut party: BTreeMap<CharacterId, CharacterSheet> = BTreeMap::new();
+    party.insert(sheet.id.clone(), sheet);
+    let downed: HashSet<UserId> = [UserId(1)].into_iter().collect();
+
+    let long_summary = "Ф\u{0451}дор разбил печать культа, и отряд двинулся к старому маяку среди мокрых скал, а ночь опускалась на порт, и ветер доносил запах соли и гари от затонувших кораблей у самого причала старой верфи, и туман скрывал очертания ут\u{0451}сов у воды.".to_owned();
+    assert!(long_summary.chars().count() >= 210);
+    let events = vec![(
+        GameEvent::CampaignFinished {
+            campaign_id: camp.id.clone(),
+            outcome: "victory".to_owned(),
+            summary: long_summary,
+        },
+        1u64,
+    )];
+    let summary = build_finale_summary(&events, false, false, ["", ""], &downed, false, &party);
+    assert!(summary.contains("Без сознания (Федор, 0 HP)."), "{summary}");
+    assert!(!summary.contains('\u{0451}'), "{summary}");
+
+    let retreat_events = vec![(
+        GameEvent::CampaignFinished {
+            campaign_id: camp.id.clone(),
+            outcome: "retreat".to_owned(),
+            summary: "Отряд отступил к причалу.".to_owned(),
+        },
+        1u64,
+    )];
+    let retreat = build_finale_summary(
+        &retreat_events,
+        false,
+        false,
+        ["", ""],
+        &downed,
+        true,
+        &party,
+    );
+    assert!(retreat.contains("0 HP"), "{retreat}");
+
+    let leak_events = vec![(
+        GameEvent::CampaignFinished {
+            campaign_id: camp.id.clone(),
+            outcome: "victory".to_owned(),
+            summary: "Отряд завершил темный ритуал маяка у воды.".to_owned(),
+        },
+        1u64,
+    )];
+    let leaked = build_finale_summary(
+        &leak_events,
+        false,
+        false,
+        ["т\u{0451}мный ритуал маяка", ""],
+        &HashSet::new(),
+        false,
+        &party,
+    );
+    assert!(!leaked.contains("ритуал"), "{leaked}");
+    assert!(leaked.contains("Отряд добился победы."), "{leaked}");
+}

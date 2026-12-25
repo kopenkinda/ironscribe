@@ -212,9 +212,147 @@ pub struct WindowResolution {
     /// Outcome code of the final `CampaignFinished` event (`victory`, `pyrrhic`, `dark_twist`, `tpk`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_outcome: Option<String>,
+    /// Cleaned 1-2 sentence finale summary for the public post (#71).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finale_summary: Option<String>,
     /// Tone of the campaign this resolution belongs to.
     #[serde(default)]
     pub campaign_tone: dnd_domain::model::CampaignTone,
+}
+
+/// Cleaned finale summary for the public post (#71): normalized typography,
+/// DM secret leak guard, confirmed event facts, downed hero note, and word/char caps.
+#[allow(clippy::too_many_lines)]
+fn build_finale_summary(
+    events: &[(GameEvent, u64)],
+    dark_twist_active: bool,
+    brutal: bool,
+    secrets: [&str; 2],
+    post_turn_unconscious: &HashSet<UserId>,
+    all_heroes_down: bool,
+    party: &BTreeMap<CharacterId, CharacterSheet>,
+) -> String {
+    let (outcome, raw_summary) = events
+        .iter()
+        .rev()
+        .find_map(|(ev, _)| match ev {
+            GameEvent::CampaignFinished {
+                outcome, summary, ..
+            } => Some((outcome.clone(), summary.clone())),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let normalized = crate::storyteller::normalize_ru_summary(&raw_summary);
+    let norm_secrets = [
+        crate::storyteller::normalize_ru_summary(secrets[0]),
+        crate::storyteller::normalize_ru_summary(secrets[1]),
+    ];
+    let leaks = !dark_twist_active
+        && !normalized.is_empty()
+        && crate::scenario_builder::secret_leaks_into_intro(
+            [norm_secrets[0].as_str(), norm_secrets[1].as_str()],
+            [raw_summary.as_str(), normalized.as_str()],
+        );
+    let mut summary = if normalized.is_empty() || leaks {
+        let mut base = crate::storyteller::finale_outcome_line(&outcome).to_owned();
+        let mut facts: Vec<String> = Vec::new();
+        for (ev, _) in events {
+            match ev {
+                GameEvent::EnemyDamaged {
+                    enemy_name,
+                    defeated,
+                    ..
+                } if *defeated => {
+                    let name = enemy_name.trim();
+                    let fact = if name.is_empty() {
+                        "Враг повержен.".to_owned()
+                    } else {
+                        format!("Враг повержен ({name}).")
+                    };
+                    if !facts.contains(&fact) {
+                        facts.push(fact);
+                    }
+                }
+                GameEvent::ClockAdvanced {
+                    clock_name,
+                    new_value,
+                    max_value,
+                    ..
+                } if *max_value > 0 && *new_value >= *max_value => {
+                    let label = dnd_domain::scenario::format_clock_label(clock_name);
+                    let fact =
+                        format!("Счетчик «{label}» достиг предела ({new_value}/{max_value}).");
+                    if !facts.contains(&fact) {
+                        facts.push(fact);
+                    }
+                }
+                GameEvent::ItemGranted { item, .. } => {
+                    let name = item.name.trim();
+                    if !name.is_empty() {
+                        let fact = format!("Получено «{name}».");
+                        if !facts.contains(&fact) {
+                            facts.push(fact);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !facts.is_empty() {
+            base.push(' ');
+            base.push_str(&facts.join(" "));
+        }
+        base
+    } else {
+        normalized
+    };
+    summary = crate::storyteller::normalize_ru_summary(&summary);
+    let mut tail_note: Option<String> = None;
+    if all_heroes_down
+        && matches!(
+            outcome.as_str(),
+            "retreat" | "partial" | "dark_twist" | "defeat" | "tpk"
+        )
+    {
+        if !summary.to_lowercase().contains("0 hp") {
+            tail_note = Some(if brutal {
+                "Весь отряд погиб (0 HP).".to_owned()
+            } else {
+                "Все герои без сознания (0 HP).".to_owned()
+            });
+        }
+    } else if !post_turn_unconscious.is_empty() {
+        let mut names: Vec<String> = party
+            .values()
+            .filter(|sheet| post_turn_unconscious.contains(&sheet.owner))
+            .map(|sheet| crate::storyteller::normalize_ru_summary(&sheet.name))
+            .collect();
+        names.sort();
+        let lower = summary.to_lowercase();
+        let covered = lower.contains("0 hp")
+            && names
+                .iter()
+                .all(|name| lower.contains(&name.to_lowercase()));
+        if !covered {
+            tail_note = Some(format!("Без сознания ({}, 0 HP).", names.join(", ")));
+        }
+    }
+    if let Some(tail_note) = tail_note {
+        let tail_words = tail_note.split_whitespace().count();
+        let tail_chars = tail_note.chars().count();
+        if 35 <= tail_words || 220 <= tail_chars + 1 {
+            summary =
+                crate::storyteller::cap_words_and_chars(&format!("{summary} {tail_note}"), 35, 220);
+        } else {
+            let base_capped = crate::storyteller::cap_words_and_chars(
+                &summary,
+                35usize.saturating_sub(tail_words),
+                220usize.saturating_sub(tail_chars + 1),
+            );
+            summary = format!("{base_capped} {tail_note}");
+        }
+    }
+    crate::storyteller::cap_words_and_chars(&summary, 35, 220)
 }
 
 type WindowUsageMap = HashMap<(String, i64), (u8, u8, u64)>;
@@ -3112,6 +3250,8 @@ impl TurnCoordinator {
         )> = None;
         let mut committed_card_version: u32 = 0;
         let mut committed_finish_outcome: Option<String> = None;
+        let mut committed_finale_summary: Option<String> = None;
+        let mut committed_episode_summary = summary.clone();
         let mut committed_tone = campaign.settings.tone;
         let next_scene_kind = active_scenario
             .scenes
@@ -3171,6 +3311,7 @@ impl TurnCoordinator {
 
             let mut attempt_narration = narration.clone();
             let mut attempt_events = all_events.clone();
+            let mut attempt_summary = summary.clone();
             let attempt_tone = fresh_campaign.settings.tone;
             if is_campaign_finished && all_heroes_down && !effective_finale_finished {
                 let (auto_outcome, auto_text, auto_summary) = if attempt_tone
@@ -3216,12 +3357,28 @@ impl TurnCoordinator {
             if is_campaign_finished && all_heroes_down {
                 let brutal = attempt_tone == dnd_domain::model::CampaignTone::Brutal;
                 let forced = if brutal { "tpk" } else { "defeat" };
+                let forced_summary = if brutal {
+                    "Весь отряд погиб в финальном столкновении (0 HP)."
+                } else {
+                    "Все герои пали без сознания (0 HP), цель упущена."
+                };
                 for (ev, _) in &mut attempt_events {
-                    if let GameEvent::CampaignFinished { outcome, .. } = ev
+                    if let GameEvent::CampaignFinished {
+                        outcome,
+                        summary: ev_summary,
+                        ..
+                    } = ev
                         && (matches!(outcome.as_str(), "victory" | "pyrrhic")
                             || (brutal && outcome.as_str() == "defeat"))
                     {
+                        let old_summary = ev_summary.clone();
                         forced.clone_into(outcome);
+                        forced_summary.clone_into(ev_summary);
+                        for entry in &mut attempt_summary.entries {
+                            if entry.text == old_summary {
+                                forced_summary.clone_into(&mut entry.text);
+                            }
+                        }
                     }
                 }
             }
@@ -3372,7 +3529,7 @@ impl TurnCoordinator {
                 } else {
                     next_scene_intro.clone()
                 },
-                summary: Some(summary.clone()),
+                summary: Some(attempt_summary.clone()),
                 outbox_delivery_id: Some(delivery_id.clone()),
                 delivered_secrets: delivered_secrets.clone(),
                 leveled_up_users: leveled_up_users.clone(),
@@ -3385,8 +3542,24 @@ impl TurnCoordinator {
                 public_story: None,
                 card_version,
                 finish_outcome: finish_outcome.clone(),
+                finale_summary: None,
                 campaign_tone: attempt_tone,
             };
+            outbox_payload.finale_summary = is_campaign_finished.then(|| {
+                let concept = active_scenario.concept.as_ref();
+                build_finale_summary(
+                    &attempt_events,
+                    concept.is_some_and(|c| c.dark_twist_active),
+                    attempt_tone == dnd_domain::model::CampaignTone::Brutal,
+                    [
+                        concept.map_or("", |c| c.hidden_truth.as_str()),
+                        concept.map_or("", |c| c.catastrophe_outcome.as_str()),
+                    ],
+                    &post_turn_unconscious,
+                    all_heroes_down,
+                    &merged_chars,
+                )
+            });
             let input = crate::storyteller::from_turn(
                 &outbox_payload,
                 &window,
@@ -3457,7 +3630,7 @@ impl TurnCoordinator {
                     taken_at_ms: now_ms,
                     characters: merged_chars,
                 }),
-                episode_summary: Some(summary.clone()),
+                episode_summary: Some(attempt_summary.clone()),
                 updated_scenario: updated_scenario.clone(),
                 updated_projection: Some(projection.clone()),
                 turn_record,
@@ -3476,6 +3649,8 @@ impl TurnCoordinator {
                     committed_story = outbox_payload.public_story;
                     committed_card_version = card_version;
                     committed_finish_outcome = finish_outcome;
+                    committed_finale_summary = outbox_payload.finale_summary.clone();
+                    committed_episode_summary = attempt_summary;
                     committed_tone = attempt_tone;
                     committed = Some(res);
                     break;
@@ -3511,7 +3686,7 @@ impl TurnCoordinator {
             } else {
                 next_scene_intro
             },
-            summary: Some(summary),
+            summary: Some(committed_episode_summary),
             outbox_delivery_id: committed_delivery_id,
             delivered_secrets,
             leveled_up_users,
@@ -3524,6 +3699,7 @@ impl TurnCoordinator {
             public_story: committed_story,
             card_version: committed_card_version,
             finish_outcome: committed_finish_outcome,
+            finale_summary: committed_finale_summary,
             campaign_tone: committed_tone,
         })
     }
@@ -3560,6 +3736,7 @@ impl TurnCoordinator {
             public_story: None,
             card_version: 0,
             finish_outcome: None,
+            finale_summary: None,
             campaign_tone: campaign.settings.tone,
         };
         let mut expected_version = campaign.version;
