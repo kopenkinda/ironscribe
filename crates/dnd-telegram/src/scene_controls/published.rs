@@ -517,7 +517,15 @@ async fn submit(
     hero: &str,
     action: &SceneAction,
 ) {
+    let ui_t0 = std::time::Instant::now();
+    let party = crate::active_party_size(window);
     answer_toast(bot, ctx, q, "Проверяем действие…", false).await;
+    ctx.metrics.record_play_stage_duration(
+        dnd_telemetry::GameModeLabel::D20,
+        party,
+        dnd_telemetry::PlayStageLabel::UiReply,
+        ui_t0.elapsed().as_secs_f64(),
+    );
     let (action_rev, stakes) = match ctx
         .coordinator
         .submit_scene_action(
@@ -610,6 +618,20 @@ async fn submit(
             sent.id,
         );
         ctx.metrics.record_turn_submitted();
+        ctx.metrics.record_play_event(
+            dnd_telemetry::GameModeLabel::D20,
+            party,
+            dnd_telemetry::InputSourceLabel::SceneButton,
+            dnd_telemetry::PlayEventLabel::ProposalSelected,
+        );
+        if crate::bot::should_record_slot_started(false, false, action_rev) {
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                party,
+                dnd_telemetry::InputSourceLabel::SceneButton,
+                dnd_telemetry::PlayEventLabel::SlotStarted,
+            );
+        }
         dnd_telemetry::log_biz_event(
             "turn_submitted",
             target.chat_id.0,

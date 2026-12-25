@@ -535,6 +535,14 @@ fn chat_meta(chat: &teloxide::types::Chat) -> (ChatTypeLabel, &'static str, Opti
     }
 }
 
+pub(crate) const fn should_record_slot_started(
+    is_edit: bool,
+    existing_msg: bool,
+    action_rev: u32,
+) -> bool {
+    !is_edit && !existing_msg && action_rev == 1
+}
+
 const fn cmd_label(cmd: &Command) -> CommandLabel {
     match cmd {
         Command::Start(_) => CommandLabel::Start,
@@ -1411,6 +1419,12 @@ async fn cmd_new_oneshot(
                 Some(crate::v012::adventure_format_keyboard_with_tone("", tone)),
             )
             .await?;
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::Solo,
+                dnd_telemetry::InputSourceLabel::TextReply,
+                dnd_telemetry::PlayEventLabel::LobbyOpened,
+            );
         }
         cmd_guard.mark_ok();
         return Ok(());
@@ -1466,6 +1480,12 @@ async fn cmd_new_oneshot(
                 }
                 match result {
                     Ok((campaign, window)) => {
+                        bg_ctx.metrics.record_play_event(
+                            dnd_telemetry::GameModeLabel::D20,
+                            dnd_telemetry::PartySizeLabel::from_count(window.slots.len()),
+                            dnd_telemetry::InputSourceLabel::System,
+                            dnd_telemetry::PlayEventLabel::CampaignStarted,
+                        );
                         if let Err(err) = send_started_oneshot(
                             &bg_bot,
                             target,
@@ -1538,6 +1558,12 @@ async fn cmd_new_oneshot(
     .await;
     match result {
         Ok((campaign, window)) => {
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(window.slots.len()),
+                dnd_telemetry::InputSourceLabel::System,
+                dnd_telemetry::PlayEventLabel::CampaignStarted,
+            );
             send_started_oneshot(bot, target, ctx, &campaign, &window, is_private, now).await?;
             cmd_guard.mark_ok();
         }
@@ -1894,6 +1920,12 @@ async fn cmd_campaign_party(
                 bot,
                 target,
                 ctx
+            );
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+                dnd_telemetry::InputSourceLabel::TextReply,
+                dnd_telemetry::PlayEventLabel::CampaignPaused,
             );
             let sent = send_plain(
                 bot,
@@ -2515,6 +2547,7 @@ async fn handle_action_inner(
     ctx: Arc<BotContext>,
     is_edit: bool,
 ) -> ResponseResult<()> {
+    let ui_t0 = std::time::Instant::now();
     let Some(from) = msg.from.as_ref() else {
         return Ok(());
     };
@@ -2840,6 +2873,15 @@ async fn handle_action_inner(
         .await
         .is_ok()
         {
+            ctx.metrics.record_play_stage_duration(
+                dnd_telemetry::GameModeLabel::D20,
+                fresh_window.as_ref().map_or_else(
+                    || dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+                    crate::active_party_size,
+                ),
+                dnd_telemetry::PlayStageLabel::UiReply,
+                ui_t0.elapsed().as_secs_f64(),
+            );
             return Ok(());
         }
     }
@@ -2852,6 +2894,24 @@ async fn handle_action_inner(
         Some(msg.id),
     )
     .await?;
+    if existing_msg.is_none() && should_record_slot_started(is_edit, false, action_rev) {
+        let party = fresh_window.as_ref().map_or_else(
+            || dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+            crate::active_party_size,
+        );
+        ctx.metrics.record_play_event(
+            dnd_telemetry::GameModeLabel::D20,
+            party,
+            dnd_telemetry::InputSourceLabel::TextReply,
+            dnd_telemetry::PlayEventLabel::SlotStarted,
+        );
+        ctx.metrics.record_play_stage_duration(
+            dnd_telemetry::GameModeLabel::D20,
+            party,
+            dnd_telemetry::PlayStageLabel::UiReply,
+            ui_t0.elapsed().as_secs_f64(),
+        );
+    }
     {
         let mut map = ctx.stakes_messages.lock().await;
         if map.len() >= 1024 {
@@ -3052,6 +3112,12 @@ async fn handle_v012_callback(
                 }
                 match res {
                     Ok((camp, win)) => {
+                        bg_ctx.metrics.record_play_event(
+                            dnd_telemetry::GameModeLabel::D20,
+                            dnd_telemetry::PartySizeLabel::from_count(win.slots.len()),
+                            dnd_telemetry::InputSourceLabel::System,
+                            dnd_telemetry::PlayEventLabel::CampaignStarted,
+                        );
                         if bg_ctx.monetization.stars_payments_enabled
                             && matches!(
                                 c_mode,
@@ -3118,10 +3184,26 @@ async fn handle_v012_callback(
             .strip_prefix(CB_PREFIX_AID)
             .and_then(|s| s.parse::<i64>().ok())
         {
-            ctx.coordinator
+            let ui_t0 = std::time::Instant::now();
+            let aid_res = ctx
+                .coordinator
                 .aid_ally(&camp.id, user, UserId(target_uid), now_ms())
-                .await
-                .map_err(|e| v012_callback_alert(&e))
+                .await;
+            ctx.metrics.record_play_stage_duration(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(camp.members.len()),
+                dnd_telemetry::PlayStageLabel::UiReply,
+                ui_t0.elapsed().as_secs_f64(),
+            );
+            if aid_res.is_ok() {
+                ctx.metrics.record_play_event(
+                    dnd_telemetry::GameModeLabel::D20,
+                    dnd_telemetry::PartySizeLabel::from_count(camp.members.len()),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::AssistConfirmed,
+                );
+            }
+            aid_res.map_err(|e| v012_callback_alert(&e))
         } else if let Some(downed_uid) = data
             .strip_prefix(CB_PREFIX_REVIVE)
             .and_then(|s| s.parse::<i64>().ok())
@@ -3284,6 +3366,7 @@ async fn handle_ui_token_callback(
     user: UserId,
     cb_chat_title: Option<&str>,
 ) -> ResponseResult<()> {
+    let ui_t0 = std::time::Instant::now();
     let cancel_token = data
         .strip_prefix(CB_PREFIX_RESTART_CANCEL)
         .or_else(|| data.strip_prefix(CANCEL_ONESHOT_PREFIX));
@@ -3640,6 +3723,18 @@ async fn handle_ui_token_callback(
             if locked.already_locked {
                 return Ok(());
             }
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+                dnd_telemetry::InputSourceLabel::Callback,
+                dnd_telemetry::PlayEventLabel::SlotConfirmed,
+            );
+            ctx.metrics.record_play_stage_duration(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+                dnd_telemetry::PlayStageLabel::UiReply,
+                ui_t0.elapsed().as_secs_f64(),
+            );
 
             if let Some(r) = &locked.roll {
                 ctx.metrics.record_roll(extract_natural_d20(r));
@@ -3772,6 +3867,19 @@ async fn handle_ui_token_callback(
                     .await;
                 schedule_service_cleanup(bot, ctx, chat, msg_id).await;
             }
+
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+                dnd_telemetry::InputSourceLabel::Callback,
+                dnd_telemetry::PlayEventLabel::SlotConfirmed,
+            );
+            ctx.metrics.record_play_stage_duration(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
+                dnd_telemetry::PlayStageLabel::UiReply,
+                ui_t0.elapsed().as_secs_f64(),
+            );
 
             // Spawn resolution BEFORE replying so a transient Telegram send failure never stalls the turn.
             if locked.ready_to_resolve {
@@ -3910,6 +4018,32 @@ async fn handle_ui_token_callback(
                 ctx
             );
             ctx.metrics.record_vote_cast();
+            if !locked.already_voted {
+                let party_size = storage
+                    .get_campaign(&cb.campaign_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(1, |c| c.members.len());
+                ctx.metrics.record_play_event(
+                    dnd_telemetry::GameModeLabel::D20,
+                    dnd_telemetry::PartySizeLabel::from_count(party_size),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::ProposalSelected,
+                );
+                ctx.metrics.record_play_event(
+                    dnd_telemetry::GameModeLabel::D20,
+                    dnd_telemetry::PartySizeLabel::from_count(party_size),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::SlotConfirmed,
+                );
+                ctx.metrics.record_play_stage_duration(
+                    dnd_telemetry::GameModeLabel::D20,
+                    dnd_telemetry::PartySizeLabel::from_count(party_size),
+                    dnd_telemetry::PlayStageLabel::UiReply,
+                    ui_t0.elapsed().as_secs_f64(),
+                );
+            }
             if locked.ready_to_resolve {
                 if let Some(msg_id) = callback_msg_id {
                     set_disabled_result_button(

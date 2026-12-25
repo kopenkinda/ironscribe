@@ -9,7 +9,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "30s",
   "templating": {
     "list": [
@@ -316,6 +316,60 @@
           "expr": "sum by (face) (ironscribe_d20_faces_total)",
           "instant": true,
           "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "row",
+      "title": "Play Funnel, Stage p90 & Post Budgets",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 }
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Play Stage Latency p90 (s)",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.90, sum by (le, stage) (rate(ironscribe_play_stage_duration_seconds_bucket[15m])))",
+          "legendFormat": "{{stage}}"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Play Funnel & Slot Outcomes",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (event) (increase(ironscribe_play_events_total[15m]))",
+          "legendFormat": "{{event}}"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "Short Post Budget & Photo Outcomes",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kind, outcome) (increase(ironscribe_play_post_budget_total[15m]))",
+          "legendFormat": "post:{{kind}}:{{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (source, reason) (increase(ironscribe_play_photo_outcomes_total[15m]))",
+          "legendFormat": "photo:{{source}}:{{reason}}"
         }
       ]
     }

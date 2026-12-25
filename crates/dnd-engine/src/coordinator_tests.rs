@@ -3590,3 +3590,102 @@ async fn playtest_74_ambiguous_move_clarifies_once_then_proceeds_and_clock_dedup
         ]
     );
 }
+
+#[test]
+fn telemetry_helpers_separate_early_and_overdue_closes_and_count_spent_items() {
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
+        UserId(1),
+        PlayerSlotState::ActionRecorded {
+            text: "Осмотреть арку".into(),
+            stakes: None,
+            confirmed: false,
+            locked_roll: None,
+            ready: false,
+            action_rev: 1,
+            source_message_id: 1,
+            stakes_message_id: None,
+        },
+    );
+    slots.insert(
+        UserId(2),
+        PlayerSlotState::ActionRecorded {
+            text: "Идти вперед".into(),
+            stakes: None,
+            confirmed: true,
+            locked_roll: None,
+            ready: true,
+            action_rev: 1,
+            source_message_id: 2,
+            stakes_message_id: None,
+        },
+    );
+    slots.insert(UserId(3), PlayerSlotState::Pending);
+    slots.insert(UserId(4), PlayerSlotState::Paused { missed_streak: 2 });
+    let mut window = ActionWindow {
+        id: WindowId("w-tel".into()),
+        campaign_id: CampaignId("c-tel".into()),
+        scene_id: "start".into(),
+        kind: WindowKind::Action,
+        status: WindowStatus::Closing,
+        version: 1,
+        opens_at_ms: 1_000,
+        deadline_ms: 10_000,
+        closing_started_at_ms: Some(12_500),
+        resolve_attempts: 1,
+        next_retry_at_ms: None,
+        slots,
+        vote: None,
+        scoreboard_message_id: None,
+        reminded_before_deadline: false,
+    };
+
+    assert_eq!(active_party_size_for(&window), 3);
+    assert_eq!(overdue_close_lag_for(&window, 12_500, false), None);
+    assert_eq!(overdue_close_lag_for(&window, 9_500, true), None);
+    assert_eq!(overdue_close_lag_for(&window, 12_500, true), Some(2_500));
+    window.resolve_attempts = 2;
+    assert_eq!(overdue_close_lag_for(&window, 12_500, true), None);
+
+    assert_eq!(deadline_dropped_slots_for(&window, 12_500, false), 0);
+    assert_eq!(deadline_dropped_slots_for(&window, 9_500, true), 0);
+    assert_eq!(deadline_dropped_slots_for(&window, 12_500, true), 1);
+
+    let events = vec![
+        (
+            GameEvent::ItemUsed {
+                campaign_id: CampaignId("c-tel".into()),
+                character: CharacterId("ch-1".into()),
+                item_name: "Факел".into(),
+                hook_id: None,
+                outcome: "Осветил арку.".into(),
+            },
+            1_000,
+        ),
+        (
+            GameEvent::ItemRemoved {
+                campaign_id: CampaignId("c-tel".into()),
+                character: CharacterId("ch-1".into()),
+                item: dnd_domain::model::Item {
+                    name: "Зелье".into(),
+                    quantity: 1,
+                    notes: Some("Лечит".into()),
+                    is_key: false,
+                    hook_id: None,
+                    status: dnd_domain::model::ItemStatus::Used,
+                },
+            },
+            1_001,
+        ),
+        (
+            GameEvent::DmNarrated {
+                campaign_id: CampaignId("c-tel".into()),
+                turn: TurnNumber(1),
+                scene_id: "start".into(),
+                text: "Тишина.".into(),
+            },
+            1_002,
+        ),
+    ];
+    assert_eq!(items_spent_count_for(&events), 2);
+}

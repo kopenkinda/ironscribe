@@ -858,7 +858,7 @@ impl Storage for InstrumentedStorage {
             self.inner.mark_delivery_progress(id, sent_parts).await,
         )
     }
-    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> dnd_storage::Result<()> {
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> dnd_storage::Result<bool> {
         let t0 = Instant::now();
         self.observe(
             "mark_delivery_succeeded",

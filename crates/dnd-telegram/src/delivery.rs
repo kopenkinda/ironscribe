@@ -102,6 +102,17 @@ async fn send_short_start(
     )
     .await?;
     record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id).await;
+    ctx.metrics.record_post_budget(
+        dnd_telemetry::GameModeLabel::D20,
+        post.kind.telemetry_label(),
+        post.budget_outcome(),
+    );
+    ctx.metrics.record_play_event(
+        dnd_telemetry::GameModeLabel::D20,
+        crate::active_party_size(window),
+        dnd_telemetry::InputSourceLabel::System,
+        dnd_telemetry::PlayEventLabel::SceneDelivered,
+    );
     crate::illustrations::decorate_opening(
         ctx,
         bot,
@@ -113,6 +124,112 @@ async fn send_short_start(
     )
     .await;
     Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn record_delivery_committed(
+    metrics: &dnd_telemetry::Metrics,
+    res: &WindowResolution,
+    now_done_ms: u64,
+    short_post: Option<&crate::short_post::RenderedShortPost>,
+) {
+    use dnd_telemetry::{
+        GameModeLabel, InputSourceLabel, PartySizeLabel, PlayEventLabel, PlayStageLabel,
+    };
+    let party = PartySizeLabel::from_count(usize::from(res.active_party_size));
+    if let Some(lag_ms) = res.overdue_close_lag_ms {
+        metrics.record_play_stage_duration(
+            GameModeLabel::D20,
+            party,
+            PlayStageLabel::OverdueCloseLag,
+            (lag_ms as f64) / 1000.0,
+        );
+    }
+    if let Some(committed_ms) = res.committed_at_ms {
+        metrics.record_play_stage_duration(
+            GameModeLabel::D20,
+            party,
+            PlayStageLabel::CommitToDelivery,
+            (now_done_ms.saturating_sub(committed_ms) as f64) / 1000.0,
+        );
+    }
+    metrics.record_play_event_by(
+        GameModeLabel::D20,
+        party,
+        InputSourceLabel::System,
+        PlayEventLabel::SlotDroppedDeadline,
+        u64::from(res.deadline_dropped_slots),
+    );
+    metrics.record_play_event_by(
+        GameModeLabel::D20,
+        party,
+        InputSourceLabel::System,
+        PlayEventLabel::ItemSpent,
+        u64::from(res.items_spent_count),
+    );
+    if res.next_window.as_ref().is_some_and(|next| {
+        next.vote.as_ref().is_some_and(|v| !v.options.is_empty())
+            || (next.kind == dnd_domain::window::WindowKind::Action
+                && res
+                    .post_decision
+                    .as_ref()
+                    .is_none_or(|d| d.allows_action_keyboard))
+    }) {
+        metrics.record_play_event(
+            GameModeLabel::D20,
+            party,
+            InputSourceLabel::System,
+            PlayEventLabel::ProposalOffered,
+        );
+    }
+    if let Some(post) = short_post {
+        metrics.record_post_budget(
+            GameModeLabel::D20,
+            post.kind.telemetry_label(),
+            post.budget_outcome(),
+        );
+    }
+    if res.auto_paused {
+        metrics.record_play_event(
+            GameModeLabel::D20,
+            party,
+            InputSourceLabel::System,
+            PlayEventLabel::CampaignPaused,
+        );
+    } else if res.is_campaign_finished {
+        metrics.record_play_event(
+            GameModeLabel::D20,
+            party,
+            InputSourceLabel::System,
+            PlayEventLabel::CampaignFinished,
+        );
+        metrics.record_play_event(
+            GameModeLabel::D20,
+            party,
+            InputSourceLabel::System,
+            PlayEventLabel::FinaleDelivered,
+        );
+    } else {
+        metrics.record_play_event(
+            GameModeLabel::D20,
+            party,
+            InputSourceLabel::System,
+            PlayEventLabel::SceneDelivered,
+        );
+    }
+}
+
+fn record_system_event(
+    metrics: &dnd_telemetry::Metrics,
+    res: &WindowResolution,
+    event: dnd_telemetry::PlayEventLabel,
+) {
+    metrics.record_play_event(
+        dnd_telemetry::GameModeLabel::D20,
+        dnd_telemetry::PartySizeLabel::from_count(usize::from(res.active_party_size)),
+        dnd_telemetry::InputSourceLabel::System,
+        event,
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -205,6 +322,12 @@ pub(crate) async fn send_started_oneshot(
         record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, first_id)
             .await;
     }
+    ctx.metrics.record_play_event(
+        dnd_telemetry::GameModeLabel::D20,
+        crate::active_party_size(window),
+        dnd_telemetry::InputSourceLabel::System,
+        dnd_telemetry::PlayEventLabel::SceneDelivered,
+    );
     Ok(())
 }
 
@@ -816,7 +939,15 @@ pub(crate) async fn handle_deleted_topic_fallback(
     .await;
     match send_resolution_parts(bot, general, ctx, Some(delivery_id), res, start_part).await {
         Ok(()) => {
-            let _ = storage.mark_delivery_succeeded(delivery_id, now_ms()).await;
+            let now_done = now_ms();
+            if matches!(
+                storage.mark_delivery_succeeded(delivery_id, now_done).await,
+                Ok(true)
+            ) {
+                let short_post = (is_short_delivery_active(ctx, chat_id).await && !res.auto_paused)
+                    .then(|| crate::short_post::render_short_resolution(res, chat_id > 0));
+                record_delivery_committed(&ctx.metrics, res, now_done, short_post.as_ref());
+            }
         }
         Err(fallback_err) => {
             tracing::warn!(
@@ -829,11 +960,18 @@ pub(crate) async fn handle_deleted_topic_fallback(
             let _ = storage
                 .close_open_windows_for_campaign(&res.campaign_id)
                 .await;
-            let _ = storage.mark_delivery_dead(delivery_id).await;
+            if storage.mark_delivery_dead(delivery_id).await.is_ok() {
+                record_system_event(
+                    &ctx.metrics,
+                    res,
+                    dnd_telemetry::PlayEventLabel::DeliveryDead,
+                );
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn deliver_resolution_with_outbox(
     bot: &TgBot,
     target: ChatTarget,
@@ -872,11 +1010,23 @@ pub(crate) async fn deliver_resolution_with_outbox(
 
     match send_resolution_parts(bot, target, ctx, Some(&delivery_id), res, 0).await {
         Ok(()) => {
-            if let Err(err) = storage
-                .mark_delivery_succeeded(&delivery_id, now_ms())
+            let now_done = now_ms();
+            match storage
+                .mark_delivery_succeeded(&delivery_id, now_done)
                 .await
             {
-                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_succeeded: {err}");
+                Ok(true) => {
+                    let short_post = (is_short_delivery_active(ctx, target.chat_id.0).await
+                        && !res.auto_paused)
+                        .then(|| {
+                            crate::short_post::render_short_resolution(res, target.chat_id.0 > 0)
+                        });
+                    record_delivery_committed(&ctx.metrics, res, now_done, short_post.as_ref());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(window_id = %res.window_id.0, "mark_delivery_succeeded: {err}");
+                }
             }
         }
         Err(err) => {
@@ -887,7 +1037,13 @@ pub(crate) async fn deliver_resolution_with_outbox(
                     "chat gone during delivery, marking chat left: {err}"
                 );
                 let _ = storage.mark_chat_left(target.chat_id.0).await;
-                let _ = storage.mark_delivery_dead(&delivery_id).await;
+                if storage.mark_delivery_dead(&delivery_id).await.is_ok() {
+                    record_system_event(
+                        &ctx.metrics,
+                        res,
+                        dnd_telemetry::PlayEventLabel::DeliveryDead,
+                    );
+                }
             } else if is_topic_deleted(&err) {
                 tracing::warn!(
                     chat_id = redact_chat_id_for_log(target.chat_id.0),
@@ -914,6 +1070,12 @@ pub(crate) async fn deliver_resolution_with_outbox(
                 let next_at = now_ms().saturating_add(delivery_retry_delay_ms(0));
                 if let Err(mark_err) = storage.mark_delivery_failed(&delivery_id, next_at).await {
                     tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
+                } else {
+                    record_system_event(
+                        &ctx.metrics,
+                        res,
+                        dnd_telemetry::PlayEventLabel::DeliveryFailed,
+                    );
                 }
             }
         }
@@ -963,11 +1125,31 @@ pub(crate) async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>,
         .await
         {
             Ok(()) => {
-                if let Err(err) = storage
-                    .mark_delivery_succeeded(&delivery.id, now_ms())
+                let now_done = now_ms();
+                match storage
+                    .mark_delivery_succeeded(&delivery.id, now_done)
                     .await
                 {
-                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_succeeded: {err}");
+                    Ok(true) => {
+                        let short_post = (is_short_delivery_active(ctx, delivery.chat_id).await
+                            && !res.auto_paused)
+                            .then(|| {
+                                crate::short_post::render_short_resolution(
+                                    &res,
+                                    delivery.chat_id > 0,
+                                )
+                            });
+                        record_delivery_committed(
+                            &ctx.metrics,
+                            &res,
+                            now_done,
+                            short_post.as_ref(),
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(delivery_id = %delivery.id, "mark_delivery_succeeded: {err}");
+                    }
                 }
                 tracing::info!(
                     chat_id = redact_chat_id_for_log(delivery.chat_id),
@@ -984,7 +1166,13 @@ pub(crate) async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>,
                         "chat gone during outbox retry, marking chat left: {err}"
                     );
                     let _ = storage.mark_chat_left(delivery.chat_id).await;
-                    let _ = storage.mark_delivery_dead(&delivery.id).await;
+                    if storage.mark_delivery_dead(&delivery.id).await.is_ok() {
+                        record_system_event(
+                            &ctx.metrics,
+                            &res,
+                            dnd_telemetry::PlayEventLabel::DeliveryDead,
+                        );
+                    }
                 } else if is_topic_deleted(&err) {
                     tracing::warn!(
                         chat_id = redact_chat_id_for_log(delivery.chat_id),
@@ -1009,7 +1197,13 @@ pub(crate) async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>,
                         attempts = delivery.attempts + 1,
                         "outbox retries exhausted; moving delivery to dead-letter: {err_str}"
                     );
-                    let _ = storage.mark_delivery_dead(&delivery.id).await;
+                    if storage.mark_delivery_dead(&delivery.id).await.is_ok() {
+                        record_system_event(
+                            &ctx.metrics,
+                            &res,
+                            dnd_telemetry::PlayEventLabel::DeliveryDead,
+                        );
+                    }
                     maybe_notify_admin_dead_outbox(
                         bot,
                         ctx,
@@ -1024,6 +1218,12 @@ pub(crate) async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>,
                     if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await
                     {
                         tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
+                    } else {
+                        record_system_event(
+                            &ctx.metrics,
+                            &res,
+                            dnd_telemetry::PlayEventLabel::DeliveryFailed,
+                        );
                     }
                     tracing::warn!(
                         chat_id = redact_chat_id_for_log(delivery.chat_id),
@@ -1156,7 +1356,7 @@ pub(crate) async fn deadline_sweeper(bot: TgBot, ctx: Arc<BotContext>, cancel: C
 
         // Resolve expired windows BEFORE sending reminders so expired turns don't get a "0m left" ping.
         let t_sweep = Instant::now();
-        match ctx.coordinator.sweep_expired_windows(now).await {
+        match ctx.coordinator.sweep_expired_windows(now_ms()).await {
             Ok(resolutions) if !resolutions.is_empty() => {
                 let count = f64::from(u32::try_from(resolutions.len()).unwrap_or(1).max(1));
                 let per_window_secs = t_sweep.elapsed().as_secs_f64() / count;
@@ -1453,5 +1653,127 @@ mod opening_tests {
             assert!(!intro_region.contains('Ё'), "{intro_region}");
             assert!(!intro_region.contains('—'), "{intro_region}");
         }
+    }
+}
+
+#[cfg(test)]
+mod delivery_committed_tests {
+    use super::*;
+    use dnd_domain::model::CampaignTone;
+    use dnd_storage::{PendingDelivery, sqlite::SqliteStorage};
+    use dnd_telemetry::{Metrics, PlayEventLabel};
+
+    fn test_resolution() -> WindowResolution {
+        WindowResolution {
+            window_id: WindowId("w-1".into()),
+            campaign_id: CampaignId("camp-1".into()),
+            narration: String::new(),
+            roll_summaries: Vec::new(),
+            next_scene_id: "bridge-scene".into(),
+            next_window: None,
+            is_campaign_finished: false,
+            state_changes: Vec::new(),
+            next_scene_intro: None,
+            summary: None,
+            outbox_delivery_id: None,
+            delivered_secrets: Vec::new(),
+            leveled_up_users: Vec::new(),
+            advanced_to_act: None,
+            turn_record_id: None,
+            next_scene_kind: None,
+            urgent_combat: false,
+            nearest_counter: None,
+            post_decision: None,
+            public_story: None,
+            card_version: 0,
+            finish_outcome: None,
+            finale_summary: None,
+            choice_facts: Vec::new(),
+            clock_shift: None,
+            campaign_tone: CampaignTone::Classic,
+            active_party_size: 3,
+            overdue_close_lag_ms: Some(250),
+            committed_at_ms: Some(1_000),
+            deadline_dropped_slots: 0,
+            auto_paused: false,
+            items_spent_count: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_emits_scene_once_through_storage_ack_gate() {
+        use dnd_domain::model::{
+            Campaign, CampaignMode, CampaignSettings, CombatMode, Locale, RulesetKind, TurnNumber,
+            TurnTriggerMode, UserId,
+        };
+        use dnd_storage::Storage as _;
+
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+        let res = test_resolution();
+        let camp = Campaign {
+            id: res.campaign_id.clone(),
+            telegram_chat_id: -1001,
+            telegram_thread_id: None,
+            name: "Test".into(),
+            settings: CampaignSettings {
+                ruleset: RulesetKind::Srd2014,
+                combat_mode: CombatMode::TheaterOfTheMind,
+                turn_trigger: TurnTriggerMode::Explicit,
+                locale: Locale::Ru,
+                show_en_terms_hint: false,
+                window_preset: dnd_domain::window::WindowPreset::Standard12h,
+                campaign_mode: CampaignMode::Oneshot,
+                tone: CampaignTone::Classic,
+            },
+            owner: UserId(1),
+            members: std::collections::BTreeMap::new(),
+            turn: TurnNumber(1),
+            version: 0,
+            initiative_order: Vec::new(),
+            active_character: None,
+        };
+        storage.upsert_campaign(&camp).await.unwrap();
+        let delivery = PendingDelivery {
+            id: "del-1".into(),
+            campaign_id: res.campaign_id.clone(),
+            chat_id: -1001,
+            thread_id: None,
+            payload_json: serde_json::to_value(&res).unwrap(),
+            attempts: 0,
+            next_attempt_at_ms: 1_000,
+            sent_parts: 0,
+        };
+        storage.enqueue_pending_delivery(&delivery).await.unwrap();
+
+        let metrics = Metrics::new("test", "sqlite");
+        let now_done = 2_000;
+        if storage
+            .mark_delivery_succeeded("del-1", now_done)
+            .await
+            .unwrap()
+        {
+            record_delivery_committed(&metrics, &res, now_done, None);
+        }
+        if storage
+            .mark_delivery_succeeded("del-1", now_done + 500)
+            .await
+            .unwrap()
+        {
+            record_delivery_committed(&metrics, &res, now_done + 500, None);
+        }
+
+        let out = metrics.encode_openmetrics();
+        assert!(out.contains("event=\"SceneDelivered\"} 1"));
+        assert!(out.contains("stage=\"CommitToDelivery\""));
+        assert!(out.contains("stage=\"OverdueCloseLag\""));
+    }
+
+    #[test]
+    fn transient_failure_records_delivery_failed_once() {
+        let metrics = Metrics::new("test", "sqlite");
+        record_system_event(&metrics, &test_resolution(), PlayEventLabel::DeliveryFailed);
+        let out = metrics.encode_openmetrics();
+        assert!(out.contains("event=\"DeliveryFailed\"} 1"));
     }
 }

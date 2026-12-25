@@ -313,6 +313,7 @@ pub(crate) async fn handle_scene_callback(
     }
 
     if let Some(token) = data.strip_prefix(CB_PREFIX_SLOT_CANCEL) {
+        let ui_t0 = std::time::Instant::now();
         let now = crate::bot::now_ms();
         let cb = storage.get_ui_callback(token, now).await.ok().flatten();
         let Some(cb) = cb else {
@@ -390,7 +391,28 @@ pub(crate) async fn handle_scene_callback(
             "Заявка уже отменена или зафиксирована."
         };
         answer_toast(bot, ctx, q, notice, false).await;
+        let party = match storage
+            .get_open_window(&cb.campaign_id)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(window) => crate::active_party_size(&window),
+            None => dnd_telemetry::PartySizeLabel::Solo,
+        };
+        ctx.metrics.record_play_stage_duration(
+            dnd_telemetry::GameModeLabel::D20,
+            party,
+            dnd_telemetry::PlayStageLabel::UiReply,
+            ui_t0.elapsed().as_secs_f64(),
+        );
         if cancelled {
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                party,
+                dnd_telemetry::InputSourceLabel::Callback,
+                dnd_telemetry::PlayEventLabel::SlotCancelled,
+            );
             if let Some(wid) = win_id {
                 ctx.stakes_messages
                     .lock()

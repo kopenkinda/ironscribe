@@ -162,6 +162,7 @@ pub struct SafeLockOutcome {
 pub struct VoteLockOutcome {
     pub window_id: WindowId,
     pub ready_to_resolve: bool,
+    pub already_voted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +225,75 @@ pub struct WindowResolution {
     /// Tone of the campaign this resolution belongs to.
     #[serde(default)]
     pub campaign_tone: dnd_domain::model::CampaignTone,
+    /// Count of non-paused party slots on the resolved window (clamped to `>= 1`).
+    #[serde(default)]
+    pub active_party_size: u8,
+    /// Lag in ms between planned deadline and first overdue close start (never set on early closes or retries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue_close_lag_ms: Option<u64>,
+    /// Timestamp (ms) when turn resolution was committed, for `CommitToDelivery` latency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at_ms: Option<u64>,
+    /// Count of unconfirmed started slots dropped by deadline timeout (never set on early closes).
+    #[serde(default)]
+    pub deadline_dropped_slots: u8,
+    /// True when an empty expired window auto-paused the campaign.
+    #[serde(default)]
+    pub auto_paused: bool,
+    /// Count of committed `GameEvent::ItemUsed` / `ItemRemoved` events in this resolution.
+    #[serde(default)]
+    pub items_spent_count: u8,
+}
+
+pub(crate) fn active_party_size_for(window: &ActionWindow) -> u8 {
+    let count = window
+        .slots
+        .values()
+        .filter(|s| !matches!(s, PlayerSlotState::Paused { .. }))
+        .count();
+    u8::try_from(count.max(1)).unwrap_or(u8::MAX)
+}
+
+pub(crate) fn overdue_close_lag_for(
+    window: &ActionWindow,
+    now_ms: u64,
+    is_deadline_close: bool,
+) -> Option<u64> {
+    (is_deadline_close && window.deadline_ms <= now_ms && window.resolve_attempts == 1)
+        .then(|| now_ms.saturating_sub(window.deadline_ms))
+}
+
+pub(crate) fn deadline_dropped_slots_for(
+    window: &ActionWindow,
+    now_ms: u64,
+    is_deadline_close: bool,
+) -> u8 {
+    if !is_deadline_close || window.deadline_ms > now_ms {
+        return 0;
+    }
+    let count = window
+        .slots
+        .values()
+        .filter(|s| matches!(s, PlayerSlotState::ActionRecorded { ready: false, .. }))
+        .count();
+    u8::try_from(count).unwrap_or(u8::MAX)
+}
+
+fn fresh_commit_ms(fallback_ms: u64) -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(fallback_ms)
+}
+
+pub(crate) fn items_spent_count_for(events: &[(GameEvent, u64)]) -> u8 {
+    let count = events
+        .iter()
+        .filter(|(ev, _)| {
+            matches!(
+                ev,
+                GameEvent::ItemUsed { .. } | GameEvent::ItemRemoved { .. }
+            )
+        })
+        .count();
+    u8::try_from(count).unwrap_or(u8::MAX)
 }
 
 fn scrub_public_text(text: &str, scenario: &ScenarioGraph) -> Option<String> {
@@ -2532,6 +2602,10 @@ impl TurnCoordinator {
             if window.status != WindowStatus::Open {
                 return Err(EngineError::OneshotResolving);
             }
+            let already_voted = window
+                .vote
+                .as_ref()
+                .is_some_and(|v| v.votes.contains_key(&user));
             window.cast_vote(user, option_id)?;
             match self.storage.upsert_window(&window).await {
                 Ok(saved) => {
@@ -2539,6 +2613,7 @@ impl TurnCoordinator {
                     return Ok(VoteLockOutcome {
                         window_id: saved.id,
                         ready_to_resolve,
+                        already_voted,
                     });
                 }
                 Err(StorageError::VersionConflict { .. }) if attempt < 2 => {}
@@ -3039,6 +3114,11 @@ impl TurnCoordinator {
             locked.ok_or(EngineError::OneshotResolving)?
         };
 
+        let active_party_size = active_party_size_for(&window);
+        let overdue_close_lag_ms = overdue_close_lag_for(&window, now_ms, pause_if_empty_action);
+        let deadline_dropped_slots =
+            deadline_dropped_slots_for(&window, now_ms, pause_if_empty_action);
+
         let current_is_finale = scenario
             .scenes
             .get(&SceneId(window.scene_id.clone()))
@@ -3055,7 +3135,15 @@ impl TurnCoordinator {
                 Вернуться в игру командой /resume. Начать заново командой /new_oneshot."
                 .to_string();
             return self
-                .commit_empty_pause(&campaign, window, narration, now_ms)
+                .commit_empty_pause(
+                    &campaign,
+                    window,
+                    narration,
+                    now_ms,
+                    active_party_size,
+                    overdue_close_lag_ms,
+                    deadline_dropped_slots,
+                )
                 .await;
         }
 
@@ -3070,7 +3158,15 @@ impl TurnCoordinator {
                 Вернуться в игру командой /resume. Начать заново командой /new_oneshot."
                 .to_string();
             return self
-                .commit_empty_pause(&campaign, window, narration, now_ms)
+                .commit_empty_pause(
+                    &campaign,
+                    window,
+                    narration,
+                    now_ms,
+                    active_party_size,
+                    overdue_close_lag_ms,
+                    deadline_dropped_slots,
+                )
                 .await;
         }
 
@@ -3557,6 +3653,8 @@ impl TurnCoordinator {
         let mut committed_nearest_counter: Option<String> = None;
         let mut committed_episode_summary = summary.clone();
         let mut committed_tone = campaign.settings.tone;
+        let mut committed_items_spent_count = 0u8;
+        let mut committed_at_ms = now_ms;
         let next_scene_kind = active_scenario
             .scenes
             .get(&SceneId(next_scene_id.clone()))
@@ -3867,6 +3965,12 @@ impl TurnCoordinator {
                 choice_facts: choice_facts.clone(),
                 clock_shift: clock_shift.clone(),
                 campaign_tone: attempt_tone,
+                active_party_size,
+                overdue_close_lag_ms,
+                committed_at_ms: None,
+                deadline_dropped_slots,
+                auto_paused: false,
+                items_spent_count: items_spent_count_for(&attempt_events),
             };
             outbox_payload.finale_summary = is_campaign_finished.then(|| {
                 let concept = active_scenario.concept.as_ref();
@@ -3931,6 +4035,8 @@ impl TurnCoordinator {
                 story
             };
             outbox_payload.public_story = Some(story);
+            let commit_ts = fresh_commit_ms(now_ms);
+            outbox_payload.committed_at_ms = Some(commit_ts);
             let outbox_delivery = serde_json::to_value(&outbox_payload)
                 .ok()
                 .map(|payload_json| PendingDelivery {
@@ -3982,6 +4088,8 @@ impl TurnCoordinator {
                     committed_nearest_counter = nearest_counter;
                     committed_episode_summary = attempt_summary;
                     committed_tone = attempt_tone;
+                    committed_items_spent_count = outbox_payload.items_spent_count;
+                    committed_at_ms = commit_ts;
                     committed = Some(res);
                     break;
                 }
@@ -4034,17 +4142,28 @@ impl TurnCoordinator {
             choice_facts: committed_choice_facts,
             clock_shift: committed_clock_shift,
             campaign_tone: committed_tone,
+            active_party_size,
+            overdue_close_lag_ms,
+            committed_at_ms: Some(committed_at_ms),
+            deadline_dropped_slots,
+            auto_paused: false,
+            items_spent_count: committed_items_spent_count,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_empty_pause(
         &self,
         campaign: &Campaign,
         window: ActionWindow,
         narration: String,
         now_ms: u64,
+        active_party_size: u8,
+        overdue_close_lag_ms: Option<u64>,
+        deadline_dropped_slots: u8,
     ) -> Result<WindowResolution, EngineError> {
         let campaign_id = campaign.id.clone();
+        let commit_ts = fresh_commit_ms(now_ms);
         let delivery_id = format!("pause:{}", window.id.0);
         let mut outbox_payload = WindowResolution {
             window_id: window.id.clone(),
@@ -4073,6 +4192,12 @@ impl TurnCoordinator {
             choice_facts: Vec::new(),
             clock_shift: None,
             campaign_tone: campaign.settings.tone,
+            active_party_size,
+            overdue_close_lag_ms,
+            committed_at_ms: Some(commit_ts),
+            deadline_dropped_slots,
+            auto_paused: true,
+            items_spent_count: 0,
         };
         let mut expected_version = campaign.version;
         for attempt in 0..3 {
