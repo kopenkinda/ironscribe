@@ -65,4 +65,8 @@ You can't upload a character sheet in Telegram. Send /join to pick a fighter, ro
 
 Ironscribe is free and open source. You cover hosting and any fees your model provider charges.
 
-Design by [Dmitrii Kopenkin](https://github.com/kopenkinda). Contributors [Nikita Tarasov](https://github.com/e1ementar) and [Dmitrii Kopenkin](https://github.com/kopenkinda).
+### Contributors
+
+[Nikita Tarasov](https://github.com/e1ementar) and [Dmitrii Kopenkin](https://github.com/kopenkinda)
+
+Idea by [Nikita Tarasov](https://github.com/e1ementar). Design by [Dmitrii Kopenkin](https://github.com/kopenkinda).

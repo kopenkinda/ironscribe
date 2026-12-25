@@ -61,4 +61,8 @@ docker compose --profile sqlite up -d
 
 Бот бесплатный, исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели.
 
-Дизайн [Дмитрия Копенкина](https://github.com/kopenkinda). Участвовали [Никита Тарасов](https://github.com/e1ementar) и [Дмитрий Копенкин](https://github.com/kopenkinda).
+### Участники разработки
+
+[Никита Тарасов](https://github.com/e1ementar) и [Дмитрий Копенкин](https://github.com/kopenkinda)
+
+Идея [Никиты Тарасова](https://github.com/e1ementar). Дизайн [Дмитрия Копенкина](https://github.com/kopenkinda).

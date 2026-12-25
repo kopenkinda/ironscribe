@@ -381,12 +381,16 @@ CONTENT = {
 }
 
 
+FOOTER_IDEA = {
+    "en": ("Nikita Tarasov", "https://github.com/e1ementar"),
+    "ru": ("Никиты Тарасова", "https://github.com/e1ementar"),
+}
 FOOTER_DESIGN = {
     "en": ("Dmitrii Kopenkin", "https://github.com/kopenkinda"),
     "ru": ("Дмитрия Копенкина", "https://github.com/kopenkinda"),
 }
 # Curated human contributors only; dependabot[bot] is excluded by design.
-FOOTER_CONTRIBUTORS = {
+CONTRIBUTORS = {
     "en": [
         ("Nikita Tarasov", "https://github.com/e1ementar", "@e1ementar"),
         ("Dmitrii Kopenkin", "https://github.com/kopenkinda", "@kopenkinda"),
@@ -398,26 +402,40 @@ FOOTER_CONTRIBUTORS = {
 }
 
 
-def footer_credits_html(lang: str) -> str:
-    """Design credit and contributors as pre-built footer HTML, never escaped."""
-    name, url = FOOTER_DESIGN[lang]
+def format_contributors_html(lang: str) -> str:
+    """Join 1, 2 or 3+ contributor entries with commas and a final and / и."""
+    items = [f'{full} (<a href="{href}">{handle}</a>)' for full, href, handle in CONTRIBUTORS[lang]]
     joiner = " и " if lang == "ru" else " and "
-    lead = "Участвовали " if lang == "ru" else "Contributors "
-    design_label = "Дизайн" if lang == "ru" else "Design by"
-    people = joiner.join(
-        f'{full} (<a href="{href}">{handle}</a>)' for full, href, handle in FOOTER_CONTRIBUTORS[lang]
-    )
-    return f'{design_label} <a href="{url}">{name}</a>. {lead}{people}.'
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + joiner + items[-1]
+
+
+def format_contributors_md(lang: str) -> str:
+    """Markdown mirror of the contributor list."""
+    items = [f"[{full}]({href})" for full, href, _ in CONTRIBUTORS[lang]]
+    joiner = " и " if lang == "ru" else " and "
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + joiner + items[-1]
+
+
+def footer_credits_html(lang: str) -> str:
+    """Fixed idea and design credits for the footer, never escaped."""
+    idea_name, idea_url = FOOTER_IDEA[lang]
+    design_name, design_url = FOOTER_DESIGN[lang]
+    if lang == "ru":
+        return f'Идея <a href="{idea_url}">{idea_name}</a>. Дизайн <a href="{design_url}">{design_name}</a>.'
+    return f'Idea by <a href="{idea_url}">{idea_name}</a>. Design by <a href="{design_url}">{design_name}</a>.'
 
 
 def footer_credits_md(lang: str) -> str:
-    """Plain-text Markdown mirror of the footer credits."""
-    name, url = FOOTER_DESIGN[lang]
-    joiner = " и " if lang == "ru" else " and "
-    lead = "Участвовали " if lang == "ru" else "Contributors "
-    design_label = "Дизайн" if lang == "ru" else "Design by"
-    people = joiner.join(f"[{full}]({href})" for full, href, _ in FOOTER_CONTRIBUTORS[lang])
-    return f"{design_label} [{name}]({url}). {lead}{people}."
+    """Fixed idea and design credits as a Markdown line."""
+    idea_name, idea_url = FOOTER_IDEA[lang]
+    design_name, design_url = FOOTER_DESIGN[lang]
+    if lang == "ru":
+        return f"Идея [{idea_name}]({idea_url}). Дизайн [{design_name}]({design_url})."
+    return f"Idea by [{idea_name}]({idea_url}). Design by [{design_name}]({design_url})."
 
 
 def build_json_ld(lang: str) -> str:
@@ -461,6 +479,10 @@ def build_json_ld(lang: str) -> str:
         "screenshot": f"{BASE_URL}/assets/world-night.webp",
         "featureList": c["features"],
         "author": {"@id": PERSON_ID},
+        "contributor": [
+            {"@type": "Person", "name": full, "url": href}
+            for full, href, _ in CONTRIBUTORS[lang]
+        ],
         "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
     }
     webpage = {
@@ -566,6 +588,7 @@ def render_page(lang: str) -> str:
     footer_links_html = "\n".join(
         f'      <a href="{html.escape(url)}">{html.escape(label)}</a>' for label, url in c["footer_links"]
     )
+    contributors_html = format_contributors_html(lang)
     footer_credits = footer_credits_html(lang)
 
     return f"""<!DOCTYPE html>
@@ -675,6 +698,8 @@ def render_page(lang: str) -> str:
       <section class="leaf" id="faq">
         <h2>{html.escape(c['faq_h2'])}</h2>
 {faq_html}
+          <h3>{"Участники разработки" if lang == "ru" else "Contributors"}</h3>
+          <p>{contributors_html}</p>
       </section>
     </div>
   </main>
@@ -752,7 +777,7 @@ def render_llms_txt() -> str:
 
 ### Disambiguation
 
-Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels.
+Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels. Original idea by Nikita Tarasov (e1ementar); landing design by Dmitrii Kopenkin (kopenkinda); contributors include Nikita Tarasov and Dmitrii Kopenkin.
 
 ### Verified facts (v{VERSION}, {RELEASE_DATE})
 
@@ -813,6 +838,7 @@ def render_md_mirror(lang: str) -> str:
     lines.extend(["", "```bash", c["code_sqlite"], "```", "", f"## {c['faq_h2']}", ""])
     for q, a in c["faqs"]:
         lines.extend([f"### {q}", "", a, ""])
+    lines.extend([f"### {'Участники разработки' if lang == 'ru' else 'Contributors'}", "", format_contributors_md(lang), ""])
     lines.extend([footer_credits_md(lang), ""])
     return "\n".join(lines).rstrip() + "\n"
 
