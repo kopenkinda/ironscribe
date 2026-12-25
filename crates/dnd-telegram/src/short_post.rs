@@ -478,12 +478,31 @@ fn is_harm_or_cost_line(line: &str) -> bool {
     })
 }
 
-fn prioritize_changes(changes: &[String]) -> Vec<String> {
+pub(crate) fn is_clock_line(line: &str, clock_shift: Option<&str>) -> bool {
+    let Some(shift) = clock_shift.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let shift_head = shift
+        .split_once('(')
+        .map_or(shift, |(a, _)| a)
+        .trim()
+        .to_lowercase();
+    if shift_head.is_empty() {
+        return false;
+    }
+    let line_lower = line.trim().to_lowercase();
+    line_lower.starts_with(&shift_head) && (line_lower.contains('/') || line_lower.contains("->"))
+}
+
+fn prioritize_changes(changes: &[String], clock_shift: Option<&str>) -> Vec<String> {
     let mut high = Vec::new();
     let mut normal = Vec::new();
     for ch in changes {
-        let cleaned = normalize_ru_text(ch);
-        if cleaned.is_empty() {
+        let cleaned = dnd_engine::storyteller::strip_internal_headers(&normalize_ru_text(ch));
+        if cleaned.is_empty()
+            || dnd_engine::storyteller::is_service_header(&cleaned)
+            || is_clock_line(&cleaned, clock_shift)
+        {
             continue;
         }
         if is_harm_or_cost_line(&cleaned) {
@@ -888,7 +907,7 @@ pub fn render_short_start_with_tone(
         "Ответьте на этот пост."
     };
     let footer = vec![
-        format!("Срок до {}", short_msk(deadline_ms)),
+        format!("Срок ответа до {}", short_msk(deadline_ms)),
         if opening_ends_with_question {
             hint.to_owned()
         } else {
@@ -981,11 +1000,266 @@ pub fn classify_resolution(res: &WindowResolution) -> ShortPostKind {
     }
 }
 
+pub(crate) fn is_solo_vote(window: &ActionWindow, is_private: bool) -> bool {
+    is_private || window.slots.len() == 1
+}
+
+const VOTE_BUTTON_LABEL_MAX: usize = 32;
+
+fn strip_parentheticals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn balance_guillemets(mut out: String) -> String {
+    if out.matches('«').count() > out.matches('»').count() {
+        let pos = out.rfind('…').unwrap_or(out.len());
+        out.insert(pos, '»');
+    }
+    out
+}
+
+fn cut_word_ellipsis(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let room = max.saturating_sub(1).max(1);
+    let mut acc = Vec::new();
+    let mut len = 0usize;
+    for word in s.split_whitespace() {
+        let extra = usize::from(!acc.is_empty());
+        let wlen = word.chars().count();
+        if len + extra + wlen > room {
+            break;
+        }
+        acc.push(word);
+        len += extra + wlen;
+    }
+    let out = if acc.is_empty() {
+        let mut hard: String = s.chars().take(room).collect();
+        hard.push('…');
+        hard
+    } else {
+        let mut joined = acc.join(" ");
+        joined.push('…');
+        joined
+    };
+    balance_guillemets(out)
+}
+
+fn tail_word_ellipsis(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let room = max.saturating_sub(1).max(1);
+    let mut acc: Vec<&str> = Vec::new();
+    let mut len = 0usize;
+    for word in s.split_whitespace().rev() {
+        let extra = usize::from(!acc.is_empty());
+        let wlen = word.chars().count();
+        if len + extra + wlen > room {
+            break;
+        }
+        acc.push(word);
+        len += extra + wlen;
+    }
+    acc.reverse();
+    let out = if acc.is_empty() {
+        let chars: Vec<char> = s.chars().collect();
+        let start = chars.len().saturating_sub(room);
+        let tail: String = chars[start..].iter().collect();
+        format!("…{tail}")
+    } else {
+        format!("…{}", acc.join(" "))
+    };
+    balance_guillemets(out)
+}
+
+fn base_short_vote_labels(
+    options: &[dnd_domain::window::VoteOption],
+    max_len: usize,
+) -> Vec<String> {
+    options
+        .iter()
+        .map(|o| {
+            let raw = normalize_ru_text(&o.label);
+            if raw.chars().count() <= max_len {
+                return raw;
+            }
+            let stripped = strip_parentheticals(&raw);
+            if !stripped.is_empty() && stripped.chars().count() <= max_len {
+                stripped
+            } else {
+                let base = if stripped.is_empty() { &raw } else { &stripped };
+                cut_word_ellipsis(base, max_len)
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn vote_labels_need_numbers(options: &[dnd_domain::window::VoteOption]) -> bool {
+    if options
+        .iter()
+        .any(|o| normalize_ru_text(&o.label).chars().count() > VOTE_BUTTON_LABEL_MAX)
+    {
+        return true;
+    }
+    let base = base_short_vote_labels(options, VOTE_BUTTON_LABEL_MAX);
+    let mut seen = std::collections::HashSet::new();
+    base.iter().any(|s| !seen.insert(s.clone()))
+}
+
+/// Short mobile-safe `InlineKeyboardButton` labels for route choices (`<= 32` chars).
+/// Numbers buttons `1. ...` whenever any label is shortened or collides, and preserves
+/// the distinguishing tail when head-truncated labels would otherwise collide.
+pub(crate) fn short_vote_button_labels(options: &[dnd_domain::window::VoteOption]) -> Vec<String> {
+    let numbered = vote_labels_need_numbers(options);
+    let raw_bases: Vec<String> = options
+        .iter()
+        .map(|o| {
+            let raw = normalize_ru_text(&o.label);
+            let stripped = strip_parentheticals(&raw);
+            if stripped.is_empty() { raw } else { stripped }
+        })
+        .collect();
+    let mut labels: Vec<String> = raw_bases
+        .iter()
+        .enumerate()
+        .map(|(i, base)| {
+            if numbered {
+                let prefix = format!("{}. ", i + 1);
+                let room = VOTE_BUTTON_LABEL_MAX.saturating_sub(prefix.chars().count());
+                format!("{prefix}{}", cut_word_ellipsis(base, room))
+            } else {
+                cut_word_ellipsis(base, VOTE_BUTTON_LABEL_MAX)
+            }
+        })
+        .collect();
+    // If head-truncation caused two distinct routes to look identical (ignoring number prefix),
+    // switch those colliding entries to their distinguishing tail.
+    let cores: Vec<String> = labels
+        .iter()
+        .map(|l| {
+            l.split_once(". ")
+                .map_or(l.as_str(), |(_, rest)| rest)
+                .to_owned()
+        })
+        .collect();
+    for i in 0..labels.len() {
+        let collides = (0..labels.len()).any(|j| j != i && cores[j] == cores[i]);
+        if collides && numbered {
+            let prefix = format!("{}. ", i + 1);
+            let room = VOTE_BUTTON_LABEL_MAX.saturating_sub(prefix.chars().count());
+            labels[i] = format!("{prefix}{}", tail_word_ellipsis(&raw_bases[i], room));
+        }
+    }
+    labels
+}
+
+pub(crate) fn vote_options_have_hints(options: &[dnd_domain::window::VoteOption]) -> bool {
+    options.iter().any(|o| {
+        o.hint
+            .as_deref()
+            .is_some_and(|h| !normalize_ru_text(h).is_empty())
+    })
+}
+
+fn vote_route_preview_lines(
+    options: &[dnd_domain::window::VoteOption],
+    hint_cap: usize,
+) -> Vec<String> {
+    let numbered = vote_labels_need_numbers(options);
+    let has_hints = vote_options_have_hints(options);
+    if !has_hints && !numbered {
+        let labels: Vec<String> = options
+            .iter()
+            .map(|o| clamp_chars_ellipsis(&normalize_ru_text(&o.label), 36))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let preview = format!("Маршруты на выбор, {}.", labels.join(" / "));
+        return if preview.chars().count() <= 150 {
+            vec![format!(
+                "Маршруты на выбор, {}.",
+                labels
+                    .iter()
+                    .map(|l| escape_html(l))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            )]
+        } else {
+            vec!["Маршруты показаны на кнопках ниже.".to_owned()]
+        };
+    }
+    let mut lines = Vec::new();
+    let mut raw_len = 0usize;
+    for (i, opt) in options.iter().enumerate() {
+        let label = cut_word_ellipsis(&normalize_ru_text(&opt.label), 64);
+        if label.is_empty() {
+            continue;
+        }
+        let prefix = if numbered {
+            format!("{}. ", i + 1)
+        } else {
+            "• ".to_owned()
+        };
+        let hint = opt
+            .hint
+            .as_deref()
+            .map(normalize_ru_text)
+            .filter(|h| !h.is_empty());
+        let line = if let Some(h) = hint {
+            if hint_cap > 0 {
+                let short_hint = cut_word_ellipsis(&h, hint_cap);
+                raw_len +=
+                    prefix.chars().count() + label.chars().count() + 2 + short_hint.chars().count();
+                format!(
+                    "{prefix}<b>{}</b>. {}",
+                    escape_html(&label),
+                    escape_html(&short_hint)
+                )
+            } else {
+                raw_len += prefix.chars().count() + label.chars().count();
+                format!("{prefix}<b>{}</b>", escape_html(&label))
+            }
+        } else {
+            raw_len += prefix.chars().count() + label.chars().count();
+            format!("{prefix}<b>{}</b>", escape_html(&label))
+        };
+        lines.push(line);
+    }
+    if !has_hints && raw_len > 220 {
+        return vec!["Маршруты показаны на кнопках ниже.".to_owned()];
+    }
+    lines
+}
+
 fn build_footer_lines(
     kind: ShortPostKind,
     res: &WindowResolution,
     question: Option<&str>,
     is_private: bool,
+) -> Vec<String> {
+    build_footer_lines_with_hint_cap(kind, res, question, is_private, 96)
+}
+
+fn build_footer_lines_with_hint_cap(
+    kind: ShortPostKind,
+    res: &WindowResolution,
+    question: Option<&str>,
+    is_private: bool,
+    vote_hint_cap: usize,
 ) -> Vec<String> {
     match kind {
         ShortPostKind::Finale => vec!["Сохраните историю командой /export.".to_owned()],
@@ -994,34 +1268,16 @@ fn build_footer_lines(
             let mut lines = Vec::new();
             if let Some(window) = res.next_window.as_ref() {
                 if let Some(vote) = window.vote.as_ref() {
-                    let labels: Vec<String> = vote
-                        .options
-                        .iter()
-                        .map(|o| clamp_chars_ellipsis(&normalize_ru_text(&o.label), 36))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !labels.is_empty() {
-                        let preview = format!("Маршруты на выбор, {}.", labels.join(" / "));
-                        if preview.chars().count() <= 150 {
-                            lines.push(format!(
-                                "Маршруты на выбор, {}.",
-                                labels
-                                    .iter()
-                                    .map(|l| escape_html(l))
-                                    .collect::<Vec<_>>()
-                                    .join(" / ")
-                            ));
-                        } else {
-                            lines.push("Маршруты показаны на кнопках ниже.".to_owned());
-                        }
+                    lines.extend(vote_route_preview_lines(&vote.options, vote_hint_cap));
+                    if !is_solo_vote(window, is_private) {
+                        let tie = match vote.tie_breaker {
+                            TieBreaker::CaptainThenRandom => {
+                                "При равенстве решает капитан, иначе жребий."
+                            }
+                            TieBreaker::Random => "При равенстве жребий.",
+                        };
+                        lines.push(tie.to_owned());
                     }
-                    let tie = match vote.tie_breaker {
-                        TieBreaker::CaptainThenRandom => {
-                            "При равенстве решает капитан, иначе жребий."
-                        }
-                        TieBreaker::Random => "При равенстве жребий.",
-                    };
-                    lines.push(tie.to_owned());
                 }
                 lines.push(deadline_line(res.nearest_counter.as_deref(), window));
             }
@@ -1059,10 +1315,10 @@ fn deadline_line(counter: Option<&str>, window: &ActionWindow) -> String {
     let deadline = short_msk(window.deadline_ms);
     match counter.map(normalize_ru_text).filter(|s| !s.is_empty()) {
         Some(c) => {
-            let clamped = clamp_chars_ellipsis(&c, 70);
-            format!("{} · до {deadline}", escape_html(&clamped))
+            let clamped = clamp_chars_ellipsis(&c, 60);
+            format!("{} · Срок ответа до {deadline}", escape_html(&clamped))
         }
-        None => format!("Срок до {deadline}"),
+        None => format!("Срок ответа до {deadline}"),
     }
 }
 
@@ -1146,6 +1402,13 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     let kind = classify_resolution(res);
     let heading = if kind == ShortPostKind::Finale {
         crate::render::finale_heading_html(res.finish_outcome.as_deref())
+    } else if kind == ShortPostKind::Vote
+        && res
+            .next_window
+            .as_ref()
+            .is_some_and(|w| is_solo_vote(w, is_private))
+    {
+        "<b>Выбор маршрута</b>"
     } else {
         kind.heading_html()
     };
@@ -1164,6 +1427,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
             .map_or(res.state_changes.as_slice(), |story| {
                 story.mechanics.as_slice()
             }),
+        res.clock_shift.as_deref(),
     );
 
     let stripped_narration = without_turn_invitation(&res.narration);
@@ -1293,7 +1557,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         ));
     }
 
-    let footer = build_footer_lines(kind, res, extracted_question.as_deref(), is_private);
+    let mut footer = build_footer_lines(kind, res, extracted_question.as_deref(), is_private);
     let finale_prose = |sentences: &[String]| -> String {
         if kind == ShortPostKind::Finale {
             if sentences.is_empty() {
@@ -1305,16 +1569,52 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
             sentences.join(" ")
         }
     };
-    let mut full_details: Vec<String> = clean_rolls
+    let mut priority_details: Vec<String> = Vec::new();
+    for raw in res
+        .clock_shift
         .iter()
-        .map(|r| format!("<code>{}</code>", escape_html(r)))
-        .collect();
-    for change in &prioritized_changes {
-        if absorbed_cost.as_deref() == Some(change.as_str()) {
+        .map(String::as_str)
+        .chain(res.choice_facts.iter().map(String::as_str))
+    {
+        let cleaned = dnd_engine::storyteller::strip_internal_headers(&normalize_ru_text(raw));
+        if cleaned.is_empty() || dnd_engine::storyteller::is_service_header(&cleaned) {
             continue;
         }
-        full_details.push(escape_html(change));
+        let escaped = escape_html(&cleaned);
+        if !priority_details
+            .iter()
+            .any(|d| d.to_lowercase() == escaped.to_lowercase())
+        {
+            priority_details.push(escaped);
+        }
     }
+    let build_full_details = |prose_now: &[String]| -> Vec<String> {
+        let prose_plain_all = strip_md_markers(&finale_prose(prose_now)).to_lowercase();
+        let mut details: Vec<String> = priority_details
+            .iter()
+            .filter(|d| {
+                let plain = strip_md_markers(&decode_visible_text(d)).to_lowercase();
+                !prose_plain_all.contains(&plain)
+            })
+            .cloned()
+            .collect();
+        details.extend(
+            clean_rolls
+                .iter()
+                .map(|r| format!("<code>{}</code>", escape_html(r))),
+        );
+        for change in &prioritized_changes {
+            if absorbed_cost.as_deref() == Some(change.as_str()) {
+                continue;
+            }
+            let escaped = escape_html(change);
+            if !details.contains(&escaped) {
+                details.push(escaped);
+            }
+        }
+        details
+    };
+    let mut full_details = build_full_details(&prose_sentences);
 
     // Try fitting prose + all roll/change lines directly in the main post first.
     let mut overflow = false;
@@ -1329,12 +1629,46 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     let prose_floor = usize::from(kind != ShortPostKind::Finale);
     while count_visible_chars(&main_html) > char_budget && prose_sentences.len() > prose_floor {
         prose_sentences.pop();
+        full_details = build_full_details(&prose_sentences);
+        chosen_details.clone_from(&full_details);
         main_html = assemble_html(
             heading,
             &finale_prose(&prose_sentences),
             &chosen_details,
             &footer,
         );
+    }
+
+    if kind == ShortPostKind::Vote && count_visible_chars(&main_html) > char_budget {
+        prose_sentences.clear();
+        full_details = build_full_details(&prose_sentences);
+        chosen_details.clone_from(&full_details);
+        main_html = assemble_html(
+            heading,
+            &finale_prose(&prose_sentences),
+            &chosen_details,
+            &footer,
+        );
+        if count_visible_chars(&main_html) > char_budget {
+            for cap in [64usize, 40, 24] {
+                footer = build_footer_lines_with_hint_cap(
+                    kind,
+                    res,
+                    extracted_question.as_deref(),
+                    is_private,
+                    cap,
+                );
+                main_html = assemble_html(
+                    heading,
+                    &finale_prose(&prose_sentences),
+                    &chosen_details,
+                    &footer,
+                );
+                if count_visible_chars(&main_html) <= char_budget {
+                    break;
+                }
+            }
+        }
     }
 
     // If calculation lines still exceed char budget, keep prioritized harm/cost line(s) + overflow note.
@@ -2536,6 +2870,8 @@ mod tests {
             card_version: 0,
             finish_outcome: None,
             finale_summary: None,
+            choice_facts: Vec::new(),
+            clock_shift: None,
             campaign_tone: CampaignTone::Classic,
         }
     }
@@ -2597,10 +2933,12 @@ mod tests {
                     VoteOption {
                         id: "passage".into(),
                         label: "Темный ход".into(),
+                        hint: None,
                     },
                     VoteOption {
                         id: "bridge".into(),
                         label: "Мост".into(),
+                        hint: None,
                     },
                 ],
                 votes: BTreeMap::new(),
@@ -2875,10 +3213,12 @@ mod tests {
                     VoteOption {
                         id: "dock".into(),
                         label: "К пристани".into(),
+                        hint: None,
                     },
                     VoteOption {
                         id: "crypt".into(),
                         label: "К склепу".into(),
+                        hint: None,
                     },
                 ],
                 votes: BTreeMap::new(),
@@ -3045,6 +3385,7 @@ mod tests {
                         label: format!(
                             "Очень длинный маршрут номер {i} через затопленный коридор и старую галерею с ловушками"
                         ),
+                        hint: None,
                     })
                     .collect(),
                 votes: BTreeMap::new(),
@@ -3195,5 +3536,148 @@ mod tests {
             assert!(post.visible_chars <= 520);
             assert_clean_ru_typography(&post.main_html);
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d20_card_snapshots_59_and_decision_clarity_74() {
+        let vote_opts = vec![
+            VoteOption {
+                id: "ambush".into(),
+                label: "Свернуть в темный ход".into(),
+                hint: Some("Тянет сыростью, часовых не видно.".into()),
+            },
+            VoteOption {
+                id: "negotiation".into(),
+                label: "Выйти к дозорному у моста".into(),
+                hint: Some("Можно договориться, риск шума.".into()),
+            },
+        ];
+
+        let mut solo_vote_win = sample_window(
+            WindowKind::Vote,
+            Some(VoteWindowState {
+                prompt: "Куда двигаться?".into(),
+                options: vote_opts.clone(),
+                votes: BTreeMap::new(),
+                tie_breaker: TieBreaker::CaptainThenRandom,
+                extended_once: false,
+                resolved_winner: None,
+            }),
+        );
+        solo_vote_win
+            .slots
+            .insert(UserId(1), dnd_domain::window::PlayerSlotState::Pending);
+        let mut solo_res = base_resolution();
+        solo_res.next_window = Some(solo_vote_win);
+        let solo_post = render_short_resolution(&solo_res, true);
+        assert!(solo_post.main_html.contains("<b>Выбор маршрута</b>"));
+        assert!(
+            solo_post
+                .main_html
+                .contains("Тянет сыростью, часовых не видно.")
+        );
+        assert!(
+            solo_post
+                .main_html
+                .contains("Можно договориться, риск шума.")
+        );
+        assert!(solo_post.main_html.contains("Срок ответа до "));
+        assert!(
+            solo_post
+                .main_html
+                .contains("Выберите маршрут кнопкой ниже.")
+        );
+        assert!(!solo_post.main_html.contains("При равенстве"));
+        assert!(!solo_post.main_html.contains("капитан"));
+        assert!(
+            solo_post.visible_chars <= 520,
+            "{}",
+            solo_post.visible_chars
+        );
+        assert_clean_ru_typography(&solo_post.main_html);
+
+        let mut group_vote_win = sample_window(
+            WindowKind::Vote,
+            Some(VoteWindowState {
+                prompt: "Куда двигаться?".into(),
+                options: vote_opts,
+                votes: BTreeMap::new(),
+                tie_breaker: TieBreaker::CaptainThenRandom,
+                extended_once: false,
+                resolved_winner: None,
+            }),
+        );
+        group_vote_win
+            .slots
+            .insert(UserId(1), dnd_domain::window::PlayerSlotState::Pending);
+        group_vote_win
+            .slots
+            .insert(UserId(2), dnd_domain::window::PlayerSlotState::Pending);
+        let mut group_res = base_resolution();
+        group_res.next_window = Some(group_vote_win);
+        let group_post = render_short_resolution(&group_res, false);
+        assert!(group_post.main_html.contains("При равенстве"));
+        assert!(
+            group_post
+                .main_html
+                .contains("Тянет сыростью, часовых не видно.")
+        );
+        assert!(group_post.main_html.contains("Срок ответа до "));
+        assert!(
+            group_post.visible_chars <= 520,
+            "{}",
+            group_post.visible_chars
+        );
+        assert_clean_ru_typography(&group_post.main_html);
+
+        let long_opts = vec![
+            VoteOption {
+                id: "1".into(),
+                label: "Обойти заброшенный склад через северный двор".into(),
+                hint: None,
+            },
+            VoteOption {
+                id: "2".into(),
+                label: "Обойти заброшенный склад через южный двор".into(),
+                hint: None,
+            },
+        ];
+        let short_labels = short_vote_button_labels(&long_opts);
+        assert_eq!(short_labels.len(), 2);
+        assert_ne!(short_labels[0], short_labels[1]);
+        assert!(short_labels[0].starts_with("1. "));
+        assert!(short_labels[1].starts_with("2. "));
+        for label in &short_labels {
+            assert!(label.chars().count() <= 32, "{label}");
+        }
+        let balanced = cut_word_ellipsis("Договориться с дозорным «Ржавых ключей» у моста", 32);
+        assert_eq!(balanced.matches('«').count(), balanced.matches('»').count());
+
+        let mut shift_res = base_resolution();
+        let shift_text = "Часы ритуала (1/4). Банды перекрывают переулки.";
+        shift_res.clock_shift = Some(shift_text.into());
+        shift_res.nearest_counter = None;
+        shift_res.choice_facts = vec!["[Закрыто: x] В нише засада.".into()];
+        shift_res.state_changes = vec!["[Уточнение] служебная строка".into()];
+        shift_res.narration = "Вы свернули под арку.".into();
+        let shift_post = render_short_resolution(&shift_res, true);
+        assert!(shift_post.main_html.contains(shift_text));
+        assert!(shift_post.main_html.contains("В нише засада."));
+        assert!(shift_post.main_html.contains("Срок ответа до "));
+        assert!(!shift_post.main_html.contains("[Закрыто:"));
+        assert!(!shift_post.main_html.contains("[Уточнение]"));
+        assert_eq!(shift_post.main_html.matches(shift_text).count(), 1);
+        assert_clean_ru_typography(&shift_post.main_html);
+
+        let mut sheet = dnd_rules::pregens::build_pregen(
+            dnd_rules::pregens::PregenArchetype::Cleric,
+            dnd_domain::model::CharacterId("h1".into()),
+            CampaignId("camp-1".into()),
+            UserId(1),
+        );
+        sheet.hook_note = Some("Обещал семьям вернуть учеников гильдии.".into());
+        let card = crate::render::format_hero_card(&sheet);
+        assert!(card.contains("Связь с завязкой: Обещал семьям вернуть учеников гильдии."));
     }
 }

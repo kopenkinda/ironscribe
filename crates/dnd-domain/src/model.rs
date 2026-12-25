@@ -603,6 +603,8 @@ pub struct CharacterSheet {
     pub perks: Vec<String>,
     #[serde(default)]
     pub class_ability_uses: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_note: Option<String>,
 }
 
 impl CharacterSheet {
@@ -639,6 +641,7 @@ impl CharacterSheet {
             inspiration: false,
             perks: Vec::new(),
             class_ability_uses: BTreeMap::new(),
+            hook_note: None,
         }
     }
 

@@ -33,7 +33,7 @@ use dnd_domain::model::{
     CombatMode, Condition, Item, ItemStatus, Locale, RollId, RulesetKind, TurnNumber,
     TurnTriggerMode, UserId,
 };
-use dnd_domain::scenario::{FrontClock, ScenarioGraph, SceneId, SceneKind};
+use dnd_domain::scenario::{FrontClock, ScenarioGraph, SceneEdge, SceneId, SceneKind, SceneNode};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, RollOutcome, StakesChoice, StakesProposal, TieBreaker,
     VoteOption, VoteWindowState, WindowError, WindowId, WindowKind, WindowPreset, WindowStatus,
@@ -215,9 +215,228 @@ pub struct WindowResolution {
     /// Cleaned 1-2 sentence finale summary for the public post (#71).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finale_summary: Option<String>,
+    /// Public observed facts relevant to the upcoming choice (#74).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_facts: Vec<String>,
+    /// Single world-consequence sentence when a story clock shifted this turn (#74).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_shift: Option<String>,
     /// Tone of the campaign this resolution belongs to.
     #[serde(default)]
     pub campaign_tone: dnd_domain::model::CampaignTone,
+}
+
+fn scrub_public_text(text: &str, scenario: &ScenarioGraph) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(concept) = scenario.concept.as_ref()
+        && crate::scenario_builder::secret_leaks_into_intro(
+            [
+                concept.hidden_truth.as_str(),
+                concept.catastrophe_outcome.as_str(),
+            ],
+            [trimmed],
+        )
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn build_vote_options(node: &SceneNode, scenario: &ScenarioGraph) -> Vec<VoteOption> {
+    node.edges
+        .iter()
+        .map(|edge| {
+            let hint = edge.hint.as_deref().and_then(|raw| {
+                let normalized = crate::storyteller::normalize_ru_summary(raw);
+                scrub_public_text(&normalized, scenario)
+                    .map(|safe| crate::storyteller::cap_words_and_chars(&safe, 18, 140))
+            });
+            VoteOption {
+                id: edge.to.0.clone(),
+                label: edge.label.clone(),
+                hint,
+            }
+        })
+        .collect()
+}
+
+fn push_unique_choice_fact(facts: &mut Vec<String>, raw: &str) {
+    if facts.len() >= 2 {
+        return;
+    }
+    let cleaned = crate::storyteller::strip_internal_headers(raw);
+    let cleaned = crate::storyteller::cap_words_and_chars(&cleaned, 20, 140);
+    if cleaned.is_empty() || crate::storyteller::is_service_header(&cleaned) {
+        return;
+    }
+    let lower = cleaned.to_lowercase();
+    if facts
+        .iter()
+        .any(|existing| existing.to_lowercase() == lower)
+    {
+        return;
+    }
+    facts.push(cleaned);
+}
+
+fn extract_choice_facts(
+    new_entries: &[EpistemicEntry],
+    prev_entries: &[EpistemicEntry],
+    scenario: &ScenarioGraph,
+    next_requires_vote: bool,
+) -> Vec<String> {
+    let mut facts = Vec::new();
+    for entry in new_entries {
+        if facts.len() >= 2 {
+            break;
+        }
+        if entry.status != EpistemicStatus::ObservedFact || entry.resolved {
+            continue;
+        }
+        let trimmed = entry.text.trim();
+        if trimmed.is_empty()
+            || crate::storyteller::is_service_header(trimmed)
+            || scrub_public_text(trimmed, scenario).is_none()
+        {
+            continue;
+        }
+        push_unique_choice_fact(&mut facts, trimmed);
+    }
+    if next_requires_vote && facts.len() < 2 {
+        for entry in prev_entries.iter().rev() {
+            if facts.len() >= 2 {
+                break;
+            }
+            if entry.status != EpistemicStatus::ObservedFact || entry.resolved {
+                continue;
+            }
+            let relevant = entry.pinned
+                || entry.hook_id.is_some()
+                || matches!(entry.kind, EntryKind::Intel | EntryKind::Lead);
+            if !relevant {
+                continue;
+            }
+            let trimmed = entry.text.trim();
+            if trimmed.is_empty()
+                || crate::storyteller::is_service_header(trimmed)
+                || scrub_public_text(trimmed, scenario).is_none()
+            {
+                continue;
+            }
+            push_unique_choice_fact(&mut facts, trimmed);
+        }
+    }
+    facts
+}
+
+fn build_clock_shift(
+    events: &[(GameEvent, u64)],
+    scenario: &ScenarioGraph,
+) -> Option<(String, bool)> {
+    let (clock_name, new_value, max_value, reason) =
+        events.iter().rev().find_map(|(event, _)| match event {
+            GameEvent::ClockAdvanced {
+                clock_name,
+                new_value,
+                max_value,
+                reason,
+                ..
+            } => Some((clock_name, *new_value, *max_value, reason.as_str())),
+            _ => None,
+        })?;
+    let label = dnd_domain::scenario::format_clock_label(clock_name);
+    let front_label = dnd_domain::scenario::format_clock_label(&scenario.front.name);
+    let is_front_clock = label.to_lowercase() == front_label.to_lowercase();
+    let step = is_front_clock
+        .then(|| {
+            scenario
+                .front
+                .escalation_steps
+                .get(usize::from(new_value.saturating_sub(1)))
+                .map(|s| crate::storyteller::normalize_ru_summary(s))
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let detail = step.unwrap_or_else(|| crate::storyteller::normalize_ru_summary(reason));
+    let safe_detail = scrub_public_text(&detail, scenario)?;
+    let text = format!("{label} ({new_value}/{max_value}). {safe_detail}");
+    Some((
+        crate::storyteller::cap_words_and_chars(&text, 24, 160),
+        is_front_clock,
+    ))
+}
+
+fn edge_label_short(edge: &SceneEdge) -> String {
+    crate::storyteller::cap_words_and_chars(edge.label.trim(), 6, 48)
+}
+
+fn detect_ambiguous_move(
+    text: &str,
+    scenario: &ScenarioGraph,
+    scene_id: &str,
+    projection: Option<&dnd_domain::model::CampaignProjection>,
+) -> Option<String> {
+    let lower = text.trim().to_lowercase().replace('\u{0451}', "е");
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let node = scenario.scenes.get(&SceneId(scene_id.to_owned()))?;
+    let mut distinct_enemies: Vec<&str> = Vec::new();
+    for enemy in projection
+        .into_iter()
+        .flat_map(|p| p.active_enemies.iter())
+        .filter(|e| e.is_alive())
+    {
+        let key = enemy.name.trim();
+        if !distinct_enemies
+            .iter()
+            .any(|existing| existing.to_lowercase() == key.to_lowercase())
+        {
+            distinct_enemies.push(key);
+        }
+    }
+
+    if matches!(
+        words.as_slice(),
+        ["убегаю" | "бегу" | "сбегаю" | "отступаю"] | ["начинаю", "убегать"]
+    ) && (node.edges.len() >= 2 || (!distinct_enemies.is_empty() && !node.edges.is_empty()))
+    {
+        let question = if node.edges.len() >= 2 {
+            format!(
+                "Куда именно отступаете, «{}» или «{}»?",
+                edge_label_short(&node.edges[0]),
+                edge_label_short(&node.edges[1])
+            )
+        } else {
+            format!(
+                "Куда именно отступаете, в укрытие от врагов или к выходу «{}»?",
+                edge_label_short(&node.edges[0])
+            )
+        };
+        return Some(crate::storyteller::cap_words_and_chars(&question, 22, 160));
+    }
+
+    if matches!(words.as_slice(), ["атакую" | "бью" | "нападаю" | "ударю"])
+        && distinct_enemies.len() >= 2
+    {
+        let question = format!(
+            "Кого атакуете, {} или {}?",
+            distinct_enemies[0], distinct_enemies[1]
+        );
+        return Some(crate::storyteller::cap_words_and_chars(&question, 22, 160));
+    }
+
+    if matches!(
+        words.as_slice(),
+        ["использую" | "достаю" | "применяю", "предмет"]
+    ) {
+        return Some("Какой именно предмет из снаряжения вы применяете и на что?".to_owned());
+    }
+    None
 }
 
 /// Cleaned finale summary for the public post (#71): normalized typography,
@@ -247,12 +466,13 @@ fn build_finale_summary(
         crate::storyteller::normalize_ru_summary(secrets[0]),
         crate::storyteller::normalize_ru_summary(secrets[1]),
     ];
-    let leaks = !dark_twist_active
+    let leaks = outcome != "dark_twist"
         && !normalized.is_empty()
         && crate::scenario_builder::secret_leaks_into_intro(
             [norm_secrets[0].as_str(), norm_secrets[1].as_str()],
             [raw_summary.as_str(), normalized.as_str()],
         );
+    let _ = dark_twist_active;
     let mut summary = if normalized.is_empty() || leaks {
         let mut base = crate::storyteller::finale_outcome_line(&outcome).to_owned();
         let mut facts: Vec<String> = Vec::new();
@@ -290,6 +510,32 @@ fn build_finale_summary(
                     let name = item.name.trim();
                     if !name.is_empty() {
                         let fact = format!("Получено «{name}».");
+                        if !facts.contains(&fact) {
+                            facts.push(fact);
+                        }
+                    }
+                }
+                GameEvent::ItemUsed {
+                    item_name, outcome, ..
+                } => {
+                    let name = item_name.trim();
+                    let out = crate::storyteller::strip_internal_headers(outcome);
+                    let out = out.trim().trim_end_matches('.').trim();
+                    if !name.is_empty()
+                        && !out.is_empty()
+                        && !crate::storyteller::is_service_header(out)
+                    {
+                        let fact = format!("Предмет «{name}» сработал, {out}.");
+                        if !facts.contains(&fact) {
+                            facts.push(fact);
+                        }
+                    }
+                }
+                GameEvent::LeadResolved { outcome, .. } => {
+                    let out = crate::storyteller::strip_internal_headers(outcome);
+                    let out = out.trim().trim_end_matches('.').trim();
+                    if !out.is_empty() && !crate::storyteller::is_service_header(out) {
+                        let fact = format!("Зацепка сработала, {out}.");
                         if !facts.contains(&fact) {
                             facts.push(fact);
                         }
@@ -419,7 +665,7 @@ fn compute_turn_metadata(
     scenario: &ScenarioGraph,
     projection: &dnd_domain::model::CampaignProjection,
     next_scene_kind: Option<dnd_domain::scenario::SceneKind>,
-) -> (bool, Option<String>) {
+) -> (bool, Option<String>, bool) {
     use dnd_domain::scenario::SceneKind;
 
     let urgent_combat = projection
@@ -430,6 +676,7 @@ fn compute_turn_metadata(
             next_scene_kind,
             Some(SceneKind::Combat | SceneKind::BossFinale)
         );
+    let mut from_front = false;
     let nearest_counter = projection
         .active_enemies
         .iter()
@@ -451,6 +698,7 @@ fn compute_turn_metadata(
         })
         .or_else(|| {
             (scenario.front.max > 0).then(|| {
+                from_front = true;
                 format!(
                     "{} {}/{}",
                     dnd_domain::scenario::format_clock_label(&scenario.front.name),
@@ -459,7 +707,7 @@ fn compute_turn_metadata(
                 )
             })
         });
-    (urgent_combat, nearest_counter)
+    (urgent_combat, nearest_counter, from_front)
 }
 
 fn strip_html_for_fact(raw: &str, max_chars: usize) -> String {
@@ -1482,6 +1730,7 @@ impl TurnCoordinator {
                 &text,
                 source_message_id,
                 expected_window.is_none() && questions_used < MAX_QUESTIONS_PER_WINDOW,
+                questions_used,
             )
             .await?
         {
@@ -1587,7 +1836,7 @@ impl TurnCoordinator {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn propose_stakes_or_answer(
         &self,
         campaign: &Campaign,
@@ -1596,6 +1845,7 @@ impl TurnCoordinator {
         text: &str,
         source_message_id: i64,
         allow_questions: bool,
+        questions_used: u8,
     ) -> Result<StakesOrAnswer, EngineError> {
         use std::fmt::Write;
         let party = self.storage.list_characters(&campaign.id).await?;
@@ -1727,6 +1977,62 @@ impl TurnCoordinator {
             if !facts.is_empty() {
                 let _ = writeln!(system, "Последние факты: {}.", facts.join("; "));
             }
+        }
+        if window.kind == WindowKind::Action && allow_questions && questions_used == 0 {
+            let projection = self
+                .storage
+                .get_campaign_projection(&campaign.id)
+                .await
+                .ok()
+                .flatten();
+            if let Some(question) =
+                detect_ambiguous_move(text, &scenario, &window.scene_id, projection.as_ref())
+            {
+                return Ok(StakesOrAnswer::Answer(question));
+            }
+            system.push_str(
+                "Если две правдоподобные трактовки свободного хода ведут к разным целям, \
+                 ставкам или последствиям, вызови answer_question с ОДНИМ коротким уточняющим \
+                 вопросом (1 предложение, до 160 знаков) до броска и траты ресурсов. \
+                 Когда намерение ясно, сразу вызывай propose_stakes.\n",
+            );
+        } else if window.kind == WindowKind::Action && questions_used >= 1 {
+            let recent = self
+                .storage
+                .list_recent_events(&campaign.id, 24)
+                .await
+                .unwrap_or_default();
+            let clarifications: Vec<String> = recent
+                .iter()
+                .rev()
+                .filter_map(|rec| match &rec.event {
+                    GameEvent::DmNarrated {
+                        turn,
+                        scene_id,
+                        text: note,
+                        ..
+                    } if *turn == campaign.turn
+                        && scene_id == &window.scene_id
+                        && note.trim_start().starts_with("[Уточнение]") =>
+                    {
+                        let cleaned = crate::storyteller::strip_internal_headers(note);
+                        (!cleaned.is_empty()).then_some(cleaned)
+                    }
+                    _ => None,
+                })
+                .take(2)
+                .collect();
+            if !clarifications.is_empty() {
+                let _ = writeln!(
+                    system,
+                    "Предыдущие уточнения в этом ходе: {}.",
+                    clarifications.join("; ")
+                );
+            }
+            system.push_str(
+                "Игрок уже получил уточняющий вопрос в этом ходе. Для действия не задавай \
+                 второй уточняющий вопрос, сразу вызывай propose_stakes.\n",
+            );
         }
         if window.kind == WindowKind::Vote {
             if !allow_questions {
@@ -2400,14 +2706,7 @@ impl TurnCoordinator {
                     }
                     let vote = requires_vote.then(|| VoteWindowState {
                         prompt: format!("Сцена «{}»: куда двигаться?", node.title),
-                        options: node
-                            .edges
-                            .iter()
-                            .map(|edge| VoteOption {
-                                id: edge.to.0.clone(),
-                                label: edge.label.clone(),
-                            })
-                            .collect(),
+                        options: build_vote_options(node, &scenario),
                         votes: BTreeMap::new(),
                         tie_breaker: TieBreaker::CaptainThenRandom,
                         extended_once: false,
@@ -3142,8 +3441,10 @@ impl TurnCoordinator {
             ));
         }
 
+        let new_entries_snapshot = entries.clone();
         let episode_number = prev_summary.as_ref().map_or(1, |s| s.episode_number + 1);
         let prior_entries = prev_summary.map(|s| s.entries).unwrap_or_default();
+        let prior_entries_snapshot = prior_entries.clone();
         let mut summary = EpisodeSummary::new(
             Uuid::new_v4().to_string(),
             campaign_id.clone(),
@@ -3251,6 +3552,9 @@ impl TurnCoordinator {
         let mut committed_card_version: u32 = 0;
         let mut committed_finish_outcome: Option<String> = None;
         let mut committed_finale_summary: Option<String> = None;
+        let mut committed_choice_facts: Vec<String> = Vec::new();
+        let mut committed_clock_shift: Option<String> = None;
+        let mut committed_nearest_counter: Option<String> = None;
         let mut committed_episode_summary = summary.clone();
         let mut committed_tone = campaign.settings.tone;
         let next_scene_kind = active_scenario
@@ -3432,14 +3736,7 @@ impl TurnCoordinator {
                 }
                 let vote = requires_vote.then(|| VoteWindowState {
                     prompt: format!("Сцена «{}»: куда двигаться?", node.title),
-                    options: node
-                        .edges
-                        .iter()
-                        .map(|edge| VoteOption {
-                            id: edge.to.0.clone(),
-                            label: edge.label.clone(),
-                        })
-                        .collect(),
+                    options: build_vote_options(node, active_scenario),
                     votes: BTreeMap::new(),
                     tie_breaker: TieBreaker::CaptainThenRandom,
                     extended_once: used_vote_extension,
@@ -3472,10 +3769,36 @@ impl TurnCoordinator {
                 None
             };
 
-            let (urgent_combat, nearest_counter) = if is_campaign_finished {
-                (false, None)
+            let (urgent_combat, raw_nearest_counter, counter_from_front) = if is_campaign_finished {
+                (false, None, false)
             } else {
                 compute_turn_metadata(active_scenario, &projection, next_scene_kind)
+            };
+            let (clock_shift, clock_shift_is_front) = if is_campaign_finished {
+                (None, false)
+            } else {
+                match build_clock_shift(&attempt_events, active_scenario) {
+                    Some((shift, is_front)) => (Some(shift), is_front),
+                    None => (None, false),
+                }
+            };
+            let nearest_counter = if clock_shift_is_front && counter_from_front {
+                None
+            } else {
+                raw_nearest_counter
+            };
+            let next_requires_vote = next_window
+                .as_ref()
+                .is_some_and(|w| matches!(w.kind, WindowKind::Vote));
+            let choice_facts = if is_campaign_finished {
+                Vec::new()
+            } else {
+                extract_choice_facts(
+                    &new_entries_snapshot,
+                    &prior_entries_snapshot,
+                    active_scenario,
+                    next_requires_vote,
+                )
             };
             let pre_transition_act = advanced_to_act
                 .map_or(projection.current_act, |next| next.saturating_sub(1))
@@ -3485,9 +3808,7 @@ impl TurnCoordinator {
                 &window,
                 is_campaign_finished,
                 urgent_combat,
-                next_window
-                    .as_ref()
-                    .is_some_and(|w| matches!(w.kind, WindowKind::Vote)),
+                next_requires_vote,
                 next_scene_id != window.scene_id,
                 next_scene_intro.as_deref(),
                 nearest_counter.as_deref(),
@@ -3543,6 +3864,8 @@ impl TurnCoordinator {
                 card_version,
                 finish_outcome: finish_outcome.clone(),
                 finale_summary: None,
+                choice_facts: choice_facts.clone(),
+                clock_shift: clock_shift.clone(),
                 campaign_tone: attempt_tone,
             };
             outbox_payload.finale_summary = is_campaign_finished.then(|| {
@@ -3560,11 +3883,15 @@ impl TurnCoordinator {
                     &merged_chars,
                 )
             });
-            let input = crate::storyteller::from_turn(
+            let secrets = active_scenario.concept.as_ref().map_or(["", ""], |c| {
+                [c.hidden_truth.as_str(), c.catastrophe_outcome.as_str()]
+            });
+            let input = crate::storyteller::from_turn_with_secrets(
                 &outbox_payload,
                 &window,
                 &attempt_events,
                 &merged_chars,
+                secrets,
             );
             let story = if let Some((previous, story)) = &story_selection {
                 if *previous == input {
@@ -3650,6 +3977,9 @@ impl TurnCoordinator {
                     committed_card_version = card_version;
                     committed_finish_outcome = finish_outcome;
                     committed_finale_summary = outbox_payload.finale_summary.clone();
+                    committed_choice_facts = choice_facts;
+                    committed_clock_shift = clock_shift;
+                    committed_nearest_counter = nearest_counter;
                     committed_episode_summary = attempt_summary;
                     committed_tone = attempt_tone;
                     committed = Some(res);
@@ -3666,11 +3996,12 @@ impl TurnCoordinator {
             self.reopen_window_with_backoff(window, now_ms, false).await;
             return Err(EngineError::OneshotResolving);
         };
-        let (urgent_combat, nearest_counter) = if final_is_finished {
-            (false, None)
+        let (urgent_combat, _, _) = if final_is_finished {
+            (false, None, false)
         } else {
             compute_turn_metadata(active_scenario, &projection, next_scene_kind)
         };
+        let nearest_counter = committed_nearest_counter;
 
         Ok(WindowResolution {
             window_id: committed.closed_window.id,
@@ -3700,6 +4031,8 @@ impl TurnCoordinator {
             card_version: committed_card_version,
             finish_outcome: committed_finish_outcome,
             finale_summary: committed_finale_summary,
+            choice_facts: committed_choice_facts,
+            clock_shift: committed_clock_shift,
             campaign_tone: committed_tone,
         })
     }
@@ -3737,6 +4070,8 @@ impl TurnCoordinator {
             card_version: 0,
             finish_outcome: None,
             finale_summary: None,
+            choice_facts: Vec::new(),
+            clock_shift: None,
             campaign_tone: campaign.settings.tone,
         };
         let mut expected_version = campaign.version;
@@ -4046,7 +4381,7 @@ impl TurnCoordinator {
                             continue;
                         }
                         let name = truncate_chars(&name, 80);
-                        let notes = call
+                        let mut notes = call
                             .arguments
                             .get("notes")
                             .and_then(Value::as_str)
@@ -4063,6 +4398,21 @@ impl TurnCoordinator {
                             .and_then(Value::as_str)
                             .map(normalize_scene_id)
                             .filter(|s| !s.is_empty() && hook_states.contains_key(s));
+                        let name_lower = name.trim().to_lowercase();
+                        if notes.is_none()
+                            && let Some(hook) = scenario.story_hooks.iter().find(|h| {
+                                hook_id.as_deref().is_some_and(|id| h.id == id)
+                                    || h.title.trim().to_lowercase() == name_lower
+                            })
+                            && !hook.setup_hint.trim().is_empty()
+                        {
+                            let cleaned =
+                                crate::storyteller::normalize_ru_summary(hook.setup_hint.trim());
+                            if let Some(safe) = scrub_public_text(&cleaned, scenario) {
+                                notes =
+                                    Some(crate::storyteller::cap_words_and_chars(&safe, 18, 140));
+                            }
+                        }
                         let quantity = u16::try_from(
                             call.arguments
                                 .get("quantity")

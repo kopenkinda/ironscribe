@@ -378,7 +378,8 @@ pub(crate) async fn send_resolution_parts(
         let now = now_ms();
         let expires_at = callback_expiry_for_window(next, now);
         let mut rows = Vec::new();
-        for option in &vote.options {
+        let short_labels = crate::short_post::short_vote_button_labels(&vote.options);
+        for (option, short_label) in vote.options.iter().zip(short_labels) {
             let token = short_token();
             if storage
                 .put_ui_callback(&UiCallback {
@@ -393,7 +394,7 @@ pub(crate) async fn send_resolution_parts(
                 .is_ok()
             {
                 rows.push(vec![InlineKeyboardButton::callback(
-                    option.label.clone(),
+                    short_label,
                     format!("{CB_PREFIX_VOTE}{token}"),
                 )]);
             }
@@ -404,10 +405,35 @@ pub(crate) async fn send_resolution_parts(
             ))));
         }
         if !rows.is_empty() {
-            let prompt_html = format!(
-                "<b>Голосование:</b> {}\n<i>Можно уточнить детали у мастера реплаем, а проголосовать кнопкой ниже.</i>",
-                escape_html(&vote.prompt)
-            );
+            let is_private_chat = target.chat_id.0 > 0;
+            let numbered = crate::short_post::vote_labels_need_numbers(&vote.options);
+            let mut prompt_html = if crate::short_post::is_solo_vote(next, is_private_chat) {
+                "<b>Выбор маршрута</b>\n<i>Можно уточнить детали у мастера реплаем, а выбрать путь кнопкой ниже.</i>"
+                    .to_owned()
+            } else {
+                format!(
+                    "<b>Голосование:</b> {}\n<i>Можно уточнить детали у мастера реплаем, а проголосовать кнопкой ниже.</i>",
+                    escape_html(&vote.prompt)
+                )
+            };
+            if crate::short_post::vote_options_have_hints(&vote.options) || numbered {
+                for (i, option) in vote.options.iter().enumerate() {
+                    let prefix = if numbered {
+                        format!("\n{}. ", i + 1)
+                    } else {
+                        "\n• ".to_owned()
+                    };
+                    let _ = write!(prompt_html, "{prefix}<b>{}</b>", escape_html(&option.label));
+                    if let Some(hint) = option
+                        .hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = write!(prompt_html, ". {}", escape_html(hint));
+                    }
+                }
+            }
             let kb = InlineKeyboardMarkup::new(rows);
             let mut migrated = false;
             let sent =
@@ -507,7 +533,8 @@ pub(crate) async fn send_short_resolution_parts(
             && let Some(vote) = &next.vote
         {
             let expires_at = callback_expiry_for_window(next, now_ms());
-            for option in &vote.options {
+            let short_labels = crate::short_post::short_vote_button_labels(&vote.options);
+            for (option, short_label) in vote.options.iter().zip(short_labels) {
                 let token = short_token();
                 if storage
                     .put_ui_callback(&UiCallback {
@@ -522,7 +549,7 @@ pub(crate) async fn send_short_resolution_parts(
                     .is_ok()
                 {
                     rows.push(vec![InlineKeyboardButton::callback(
-                        option.label.clone(),
+                        short_label,
                         format!("{CB_PREFIX_VOTE}{token}"),
                     )]);
                 }
@@ -717,11 +744,37 @@ pub(crate) fn spawn_window_resolution(
             let _guard = lock.lock().await;
             let _typing = TypingGuard::start(&bot, target, ctx.metrics.clone());
             let t_res = Instant::now();
-            match ctx
-                .coordinator
-                .close_and_resolve_window_for(&campaign_id, &window_id, now_ms())
-                .await
+            let resolving =
+                ctx.coordinator
+                    .close_and_resolve_window_for(&campaign_id, &window_id, now_ms());
+            tokio::pin!(resolving);
+            let mut waiting_msg: Option<(teloxide::types::ChatId, MessageId)> = None;
+            let outcome = tokio::select! {
+                biased;
+                res = &mut resolving => res,
+                () = tokio::time::sleep(std::time::Duration::from_millis(2500)) => {
+                    let (sent_res, res) = tokio::join!(
+                        send_text_html(
+                            &bot,
+                            &ctx.metrics,
+                            target,
+                            "<i>Мастер подводит итог хода…</i>",
+                            None,
+                        ),
+                        resolving.as_mut()
+                    );
+                    if let Ok(sent) = sent_res {
+                        waiting_msg = Some((sent.chat.id, sent.id));
+                    }
+                    res
+                }
+            };
+            if let Some((chat_id, msg_id)) = waiting_msg
+                && bot.delete_message(chat_id, msg_id).send().await.is_err()
             {
+                schedule_service_cleanup(&bot, &ctx, chat_id, msg_id).await;
+            }
+            match outcome {
                 Ok(res) => {
                     ctx.metrics
                         .record_turn_resolution(t_res.elapsed().as_secs_f64());

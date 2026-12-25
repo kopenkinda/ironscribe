@@ -112,6 +112,8 @@ pub struct SceneEdge {
     pub to: SceneId,
     pub label: String,
     pub requires_vote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,6 +676,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 to: west_arch.clone(),
                 label: "Выйти к западной арке".into(),
                 requires_vote: false,
+                hint: None,
             }],
             no_vote_world_event: Some("Пока герои спорят, трактирщик гасит свечи и закрывает зал.".into()),
             kind: SceneKind::Social,
@@ -701,11 +704,13 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                     to: ambush.clone(),
                     label: "Свернуть в темный ход".into(),
                     requires_vote: true,
+                    hint: Some("Тянет сыростью и гарью, часовых не видно, но впереди темно.".into()),
                 },
                 SceneEdge {
                     to: negotiation.clone(),
                     label: "Выйти к дозорному у моста".into(),
                     requires_vote: true,
+                    hint: Some("Можно договориться с дозорным «Ржавых ключей», риск привлечь внимание.".into()),
                 },
             ],
             no_vote_world_event: Some("Пока группа медлит на развилке, патруль «Ржавых ключей» выходит первым.".into()),
@@ -723,7 +728,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: false,
             required: false,
-            player_intro: "Ход под стеной сужается. Впереди виднеется ниша.".into(),
+            player_intro: "Ход под стеной сужается. Впереди в узкой нише вас поджидают бандиты с веревками и крючьями.".into(),
             prompt_seed: "В нише под стеной героев поджидают трое бандитов с веревками и крючьями."
                 .into(),
             clues: vec![
@@ -734,6 +739,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 to: finale.clone(),
                 label: "Пробиться к чердаку «Кривого ключа»".into(),
                 requires_vote: false,
+                hint: None,
             }],
             no_vote_world_event: Some("Бандиты переходят в атаку, если партия медлит.".into()),
             kind: SceneKind::Combat,
@@ -781,7 +787,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: false,
             required: false,
-            player_intro: "У моста стоит дозорный. Он поворачивается к вам.".into(),
+            player_intro: "У моста вас встречает дозорный «Ржавых ключей». Он предлагает проводника к чердаку в обмен на услугу.".into(),
             prompt_seed: "Дозорный «Ржавых ключей» предлагает проводника к чердаку в обмен на услугу.".into(),
             clues: vec![
                 "Проводник боится того, что происходит на чердаке".into(),
@@ -791,6 +797,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 to: finale.clone(),
                 label: "Идти с проводником к чердаку".into(),
                 requires_vote: false,
+                hint: None,
             }],
             no_vote_world_event: Some("Проводник уходит, если решение затягивается.".into()),
             kind: SceneKind::Social,
@@ -813,7 +820,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: true,
             required: true,
-            player_intro: "На чердаке сквозь щели в крыше пробивается свет.".into(),
+            player_intro: "Вы поднимаетесь на чердак. Сквозь щели в крыше пробивается свет, в центре стоит алтарь «Пепельного рассвета», а в меловом круге заперты пропавшие ученики.".into(),
             prompt_seed: "На чердаке стоит алтарь «Пепельного рассвета», а пропавшие ученики заперты в меловом круге.".into(),
             clues: vec![
                 "Печать на алтаре совпадает с татуировкой слуги".into(),
@@ -936,6 +943,7 @@ mod tests {
                     to: SceneId(to.into()),
                     label: "edge".into(),
                     requires_vote: vote,
+                    hint: None,
                 })
                 .collect(),
             no_vote_world_event: None,

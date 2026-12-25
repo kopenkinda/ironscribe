@@ -383,6 +383,8 @@ fn transition_has_one_action_invitation_and_uses_rendered_player_intro() {
         card_version: 0,
         finish_outcome: None,
         finale_summary: None,
+        choice_facts: Vec::new(),
+        clock_shift: None,
         campaign_tone: dnd_domain::model::CampaignTone::Classic,
     };
     let text = format_resolution(&result);
@@ -439,10 +441,12 @@ fn format_scoreboard_and_waiting_summary_for_vote_window() {
                 dnd_domain::window::VoteOption {
                     id: "bridge".into(),
                     label: "Мост".into(),
+                    hint: None,
                 },
                 dnd_domain::window::VoteOption {
                     id: "alley".into(),
                     label: "Переулок".into(),
+                    hint: None,
                 },
             ],
             votes: std::collections::BTreeMap::from([(UserId(1), "bridge".to_string())]),
@@ -551,10 +555,12 @@ fn format_waiting_summary_for_multiplayer_action_window() {
                 dnd_domain::window::VoteOption {
                     id: "dock".into(),
                     label: "Пристань".into(),
+                    hint: None,
                 },
                 dnd_domain::window::VoteOption {
                     id: "crypt".into(),
                     label: "Склеп".into(),
+                    hint: None,
                 },
             ],
             votes: std::collections::BTreeMap::from([(UserId(1), "dock".into())]),

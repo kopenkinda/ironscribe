@@ -527,18 +527,31 @@ pub(crate) fn vote_option_label(window: &ActionWindow, user: UserId) -> Option<S
 }
 
 pub(crate) fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, String>) -> String {
-    let title = if window.kind == WindowKind::Vote {
+    let solo_vote =
+        window.kind == WindowKind::Vote && crate::short_post::is_solo_vote(window, false);
+    let title = if solo_vote {
+        "Выбор маршрута"
+    } else if window.kind == WindowKind::Vote {
         "Кто проголосовал"
     } else {
         "Кто сходил"
     };
-    let mut out = format!("<b>{title}</b>, срок до {}\n", fmt_msk(window.deadline_ms));
+    let mut out = format!(
+        "<b>{title}</b>, срок ответа до {}\n",
+        fmt_msk(window.deadline_ms)
+    );
     for (user, state) in &window.slots {
         let line = if window.kind == WindowKind::Vote {
             if let PlayerSlotState::Paused { missed_streak } = state {
                 format!("на паузе (пропущено: {missed_streak})")
             } else if let Some(choice) = vote_option_label(window, *user) {
-                format!("проголосовал: {choice}")
+                if solo_vote {
+                    format!("выбран маршрут: {choice}")
+                } else {
+                    format!("проголосовал: {choice}")
+                }
+            } else if solo_vote {
+                "ждем выбор".to_string()
             } else {
                 "ждем голос".to_string()
             }
@@ -573,7 +586,12 @@ pub(crate) fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, S
         let _ = writeln!(out, "{label}: {line}");
     }
     if let Some(vote) = &window.vote {
-        let _ = writeln!(out, "Голосование: {}", escape_html(&vote.prompt));
+        let header = if solo_vote {
+            "Маршрут"
+        } else {
+            "Голосование"
+        };
+        let _ = writeln!(out, "{header}: {}", escape_html(&vote.prompt));
         for option in &vote.options {
             let _ = writeln!(out, "- {}", escape_html(&option.label));
         }
@@ -622,7 +640,11 @@ pub(crate) fn build_scoreboard_table_spec(
     window: &ActionWindow,
     names: &HashMap<UserId, String>,
 ) -> tg_raw::TableSpec {
-    let title = if window.kind == WindowKind::Vote {
+    let solo_vote =
+        window.kind == WindowKind::Vote && crate::short_post::is_solo_vote(window, false);
+    let title = if solo_vote {
+        "Выбор маршрута"
+    } else if window.kind == WindowKind::Vote {
         "Кто проголосовал"
     } else {
         "Кто сходил"
@@ -634,6 +656,8 @@ pub(crate) fn build_scoreboard_table_spec(
                 format!("на паузе (пропущено {missed_streak})")
             } else if let Some(choice) = plain_vote_option_label(window, *user) {
                 format!("выбрал {choice}")
+            } else if solo_vote {
+                "ждем выбор".to_owned()
             } else {
                 "ждем голос".to_owned()
             }
@@ -678,7 +702,7 @@ pub(crate) fn build_scoreboard_table_spec(
     });
     tg_raw::TableSpec {
         title: Some(title.to_owned()),
-        subtitle: Some(format!("Срок до {}", fmt_msk(window.deadline_ms))),
+        subtitle: Some(format!("Срок ответа до {}", fmt_msk(window.deadline_ms))),
         columns: vec![
             tg_raw::TableColumn::left("Герой", 18),
             tg_raw::TableColumn::left("Статус", 36),
@@ -1004,9 +1028,57 @@ pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool)
         }
         blocks.push(rolls);
     }
-    if !res.state_changes.is_empty() {
+    let mut choice_lines: Vec<String> = Vec::new();
+    for raw in &res.choice_facts {
+        let cleaned = dnd_engine::storyteller::strip_internal_headers(
+            &crate::short_post::normalize_ru_text(raw),
+        );
+        if !cleaned.is_empty() && !dnd_engine::storyteller::is_service_header(&cleaned) {
+            choice_lines.push(escape_html(&cleaned));
+        }
+    }
+    if !choice_lines.is_empty() {
+        blocks.push(format!(
+            "<b>Важно для выбора</b>\n- {}",
+            choice_lines.join("\n- ")
+        ));
+    }
+    if let Some(shift) = res
+        .clock_shift
+        .as_deref()
+        .map(crate::short_post::normalize_ru_text)
+        .filter(|s| !s.is_empty())
+    {
+        let shift_lower = shift.to_lowercase();
+        let present = res.narration.to_lowercase().contains(&shift_lower)
+            || res
+                .state_changes
+                .iter()
+                .any(|line| line.to_lowercase().contains(&shift_lower));
+        if !present {
+            blocks.push(format!("<b>Сдвиг угрозы</b>\n{}", escape_html(&shift)));
+        }
+    }
+    let visible_changes: Vec<String> = res
+        .state_changes
+        .iter()
+        .filter_map(|raw| {
+            let cleaned = dnd_engine::storyteller::strip_internal_headers(
+                &crate::short_post::normalize_ru_text(raw),
+            );
+            if cleaned.is_empty()
+                || dnd_engine::storyteller::is_service_header(&cleaned)
+                || crate::short_post::is_clock_line(&cleaned, res.clock_shift.as_deref())
+            {
+                None
+            } else {
+                Some(cleaned)
+            }
+        })
+        .collect();
+    if !visible_changes.is_empty() {
         let mut changes = String::from("<b>Состояние отряда</b>");
-        for change in &res.state_changes {
+        for change in &visible_changes {
             let _ = write!(changes, "\n- {}", escape_html(change));
         }
         blocks.push(changes);
@@ -1234,8 +1306,15 @@ pub(crate) fn format_hero_card(sheet: &CharacterSheet) -> String {
     } else {
         format!("\n{}", extra.trim_end())
     };
+    let hook_line = sheet
+        .hook_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|note| format!("\nСвязь с завязкой: {}", escape_html(note)))
+        .unwrap_or_default();
     format!(
-        "<b>Герой: {}</b> ({class_part}ур. {})\nHP {}/{} | AC {}{status_line}{extra_block}\nСИЛ {} · ЛОВ {} · ТЕЛ {} · ИНТ {} · МДР {} · ХАР {}\nСнаряжение: {}",
+        "<b>Герой: {}</b> ({class_part}ур. {})\nHP {}/{} | AC {}{status_line}{extra_block}{hook_line}\nСИЛ {} · ЛОВ {} · ТЕЛ {} · ИНТ {} · МДР {} · ХАР {}\nСнаряжение: {}",
         escape_html(&sheet.name),
         sheet.level,
         sheet.hp_current,

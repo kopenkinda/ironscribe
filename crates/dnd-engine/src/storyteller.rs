@@ -91,6 +91,105 @@ pub fn cap_words_and_chars(text: &str, max_words: usize, max_chars: usize) -> St
     out
 }
 
+const SERVICE_TAGS: [&str; 3] = ["[Закрыто:", "[Уточнение", "[debug"];
+
+/// Strip leading known service tags (`[Закрыто: ...]`, `[Уточнение]`, `[debug]`)
+/// even when not followed by whitespace, and normalize Russian typography.
+#[must_use]
+pub fn strip_internal_headers(input: &str) -> String {
+    let mut text = input.trim();
+    loop {
+        if let Some(tag) = SERVICE_TAGS.iter().copied().find(|t| text.starts_with(t))
+            && let Some(close) = text[tag.len()..].find(']')
+        {
+            text = text[tag.len() + close + 1..].trim_start();
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('[')
+            && let Some(close) = rest.find(']')
+        {
+            let after = &rest[close + 1..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                text = after.trim();
+                continue;
+            }
+        }
+        break;
+    }
+    normalize_ru_summary(text)
+}
+
+/// True for internal markers, error traces, or raw tool-call headers that must never
+/// leak into public player-facing prose.
+#[must_use]
+pub fn is_service_header(text: &str) -> bool {
+    let trimmed = text.trim();
+    SERVICE_TAGS.iter().any(|tag| trimmed.starts_with(tag))
+        || trimmed.contains("Error:")
+        || trimmed.contains("LlmError")
+        || trimmed.contains("tool_call")
+}
+
+/// Concise player-safe item cue from `item.notes` (up to 7 words, no service tags).
+fn item_notes_cue(item: &dnd_domain::model::Item) -> Option<String> {
+    let raw = item.notes.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned = strip_internal_headers(raw);
+    if cleaned.is_empty() || is_service_header(&cleaned) || cleaned.split_whitespace().count() > 7 {
+        return None;
+    }
+    Some(cap_words_and_chars(&cleaned, 7, 60))
+}
+
+/// Keep up to 2 short sentences from `next_scene_intro` so transition posts show both
+/// where the previous move led and what threatens or happens here.
+fn scene_transition_fact(intro: &str, kind: PrimaryPostKind) -> Option<String> {
+    let cleaned = strip_internal_headers(intro);
+    if cleaned.is_empty() || is_service_header(&cleaned) {
+        return None;
+    }
+    let max_words = prose_words(kind).min(24);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut words = 0usize;
+    let mut chars = 0usize;
+    for chunk in cleaned.split_inclusive(['.', '!', '?']) {
+        let sentence = chunk.trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        let s_words = sentence.split_whitespace().count();
+        let extra = usize::from(!parts.is_empty());
+        let s_chars = sentence.chars().count();
+        if parts.len() >= 2 || words + s_words > max_words || chars + extra + s_chars > 180 {
+            break;
+        }
+        parts.push(sentence);
+        words += s_words;
+        chars += extra + s_chars;
+    }
+    if parts.is_empty() {
+        let fallback = cap_words_and_chars(&cleaned, max_words, 180);
+        return (!fallback.is_empty()).then_some(fallback);
+    }
+    Some(parts.join(" "))
+}
+
+/// Sanitize fallback copy so errors, service tags, or JSON fragments never surface.
+fn sanitize_fallback_line(raw: &str) -> String {
+    let cleaned = strip_internal_headers(raw);
+    if cleaned.is_empty()
+        || is_service_header(&cleaned)
+        || cleaned.contains('{')
+        || cleaned.contains('}')
+        || cleaned.contains('"')
+    {
+        return "Итоги сохранены в подробностях.".to_owned();
+    }
+    cap_words_and_chars(&cleaned, 24, 180)
+}
+
 /// Short outcome phrase for the finale summary block; unknown outcomes stay neutral.
 #[must_use]
 pub fn finale_outcome_line(outcome: &str) -> &'static str {
@@ -225,7 +324,11 @@ fn event_fact(
     event: &GameEvent,
     party: &BTreeMap<CharacterId, CharacterSheet>,
     actors: &HashSet<UserId>,
+    secrets: [&str; 2],
 ) -> Option<Fact> {
+    let leaks = |text: &str| {
+        !text.trim().is_empty() && crate::scenario_builder::secret_leaks_into_intro(secrets, [text])
+    };
     let (text, actor) = match event {
         GameEvent::EnemyDamaged {
             enemy_name,
@@ -246,11 +349,56 @@ fn event_fact(
         } => {
             let hero = party.get(character)?;
             let name = clean(&hero.name, 45)?;
-            let item = clean(&item.name, 54)?;
-            (
-                format!("{name} получает «{item}»."),
-                actors.contains(&hero.owner).then_some(name),
-            )
+            let item_name = clean(&item.name, 54)?;
+            let cue = item_notes_cue(item).filter(|c| !leaks(c));
+            let text = if let Some(cue) = cue {
+                let with_cue = format!("{name} получает «{item_name}» ({cue}).");
+                if with_cue.split_whitespace().count() <= 12 {
+                    with_cue
+                } else {
+                    format!("{name} получает «{item_name}».")
+                }
+            } else {
+                format!("{name} получает «{item_name}».")
+            };
+            (text, actors.contains(&hero.owner).then_some(name))
+        }
+        GameEvent::ItemUsed {
+            character,
+            item_name,
+            outcome,
+            ..
+        } => {
+            let hero = party.get(character)?;
+            let name = clean(&hero.name, 45)?;
+            let item_name = clean(item_name, 54)?;
+            let out = strip_internal_headers(outcome);
+            let out = out.trim().trim_end_matches('.').trim();
+            if out.is_empty() || is_service_header(out) || leaks(out) {
+                (format!("Применено «{item_name}»."), None)
+            } else {
+                let line = format!("Применено «{item_name}». {out}.");
+                (
+                    cap_words_and_chars(&line, 18, 140),
+                    actors.contains(&hero.owner).then_some(name),
+                )
+            }
+        }
+        GameEvent::LeadResolved { outcome, .. } => {
+            let out = strip_internal_headers(outcome);
+            let out = out.trim().trim_end_matches('.').trim();
+            if out.is_empty() || is_service_header(out) || leaks(out) {
+                return None;
+            }
+            let line = format!("Зацепка сработала. {out}.");
+            (cap_words_and_chars(&line, 18, 140), None)
+        }
+        GameEvent::LeadPlanted { text, .. } => {
+            let cleaned = strip_internal_headers(text);
+            if cleaned.is_empty() || is_service_header(&cleaned) || leaks(&cleaned) {
+                return None;
+            }
+            (clean(&cleaned, 120)?, None)
         }
         GameEvent::PartyRested { long_rest, .. } => (
             if *long_rest {
@@ -294,14 +442,30 @@ fn story_kind(result: &WindowResolution) -> PrimaryPostKind {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn from_turn(
     result: &WindowResolution,
     closed: &ActionWindow,
     events: &[(GameEvent, u64)],
     party: &BTreeMap<CharacterId, CharacterSheet>,
 ) -> StoryInput {
+    from_turn_with_secrets(result, closed, events, party, ["", ""])
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn from_turn_with_secrets(
+    result: &WindowResolution,
+    closed: &ActionWindow,
+    events: &[(GameEvent, u64)],
+    party: &BTreeMap<CharacterId, CharacterSheet>,
+    secrets: [&str; 2],
+) -> StoryInput {
     let kind = story_kind(result);
+    let is_solo = closed.slots.len() == 1;
+    let has_clock_shift = result
+        .clock_shift
+        .as_deref()
+        .is_some_and(|s| !strip_internal_headers(s).is_empty());
     let actors: HashSet<_> = closed
         .slots
         .iter()
@@ -313,6 +477,9 @@ pub(crate) fn from_turn(
     let mechanics: Vec<String> = events
         .iter()
         .filter(|(event, _)| {
+            if has_clock_shift && matches!(event, GameEvent::ClockAdvanced { .. }) {
+                return false;
+            }
             if let GameEvent::ConditionApplied {
                 character,
                 condition: dnd_domain::model::Condition::Exhaustion,
@@ -329,6 +496,9 @@ pub(crate) fn from_turn(
     let mut facts: Vec<_> = Vec::new();
     let mut required_event_idx: Option<usize> = None;
     for (event, _) in events {
+        if has_clock_shift && matches!(event, GameEvent::ClockAdvanced { .. }) {
+            continue;
+        }
         if let GameEvent::ConditionApplied {
             character,
             condition: dnd_domain::model::Condition::Exhaustion,
@@ -341,7 +511,7 @@ pub(crate) fn from_turn(
         if facts.len() >= 8 {
             break;
         }
-        if let Some(fact) = event_fact(event, party, &actors) {
+        if let Some(fact) = event_fact(event, party, &actors, secrets) {
             let idx = facts.len();
             let is_required = (kind == PrimaryPostKind::Reward
                 && matches!(event, GameEvent::ItemGranted { .. }))
@@ -358,13 +528,12 @@ pub(crate) fn from_turn(
         && let Some(option) = vote.options.iter().find(|option| &option.id == winner)
         && let Some(label) = clean(&option.label, 80)
     {
-        facts.insert(
-            0,
-            Fact {
-                text: format!("Отряд выбрал маршрут «{label}»."),
-                actor: None,
-            },
-        );
+        let text = if is_solo {
+            format!("Выбран маршрут «{label}».")
+        } else {
+            format!("Отряд выбрал маршрут «{label}».")
+        };
+        facts.insert(0, Fact { text, actor: None });
         required_event_idx = required_event_idx.map(|i| i + 1);
     }
     let finale_text: Option<String> = if kind == PrimaryPostKind::Finale {
@@ -404,12 +573,64 @@ pub(crate) fn from_turn(
         facts.insert(0, Fact { text, actor: None });
         required_event_idx = required_event_idx.map(|i| i + 1);
     }
+    if let Some(shift) = result
+        .clock_shift
+        .as_deref()
+        .map(strip_internal_headers)
+        .filter(|s| !s.is_empty() && !is_service_header(s))
+        && !facts.iter().any(|f| f.text == shift)
+    {
+        let insert_at = usize::from(!facts.is_empty());
+        facts.insert(
+            insert_at,
+            Fact {
+                text: shift,
+                actor: None,
+            },
+        );
+        if let Some(idx) = required_event_idx.as_mut()
+            && *idx >= insert_at
+        {
+            *idx += 1;
+        } else if required_event_idx.is_none() {
+            required_event_idx = Some(insert_at);
+        }
+    }
+    for cf in result.choice_facts.iter().take(2) {
+        let cleaned = strip_internal_headers(cf);
+        if cleaned.is_empty()
+            || is_service_header(&cleaned)
+            || facts.iter().any(|f| f.text == cleaned)
+        {
+            continue;
+        }
+        let insert_at = usize::from(!facts.is_empty()).min(facts.len());
+        facts.insert(
+            insert_at,
+            Fact {
+                text: cleaned,
+                actor: None,
+            },
+        );
+        if let Some(idx) = required_event_idx.as_mut()
+            && *idx >= insert_at
+        {
+            *idx += 1;
+        } else if required_event_idx.is_none()
+            && matches!(
+                kind,
+                PrimaryPostKind::MandatoryChoice
+                    | PrimaryPostKind::Location
+                    | PrimaryPostKind::Outcome
+            )
+        {
+            required_event_idx = Some(insert_at);
+        }
+    }
     let setting_fact = result
         .next_scene_intro
         .as_deref()
-        .and_then(|intro| intro.split_inclusive(['.', '!', '?']).next())
-        .and_then(|sentence| clean(sentence, 180))
-        .filter(|sentence| sentence.split_whitespace().count() <= prose_words(kind))
+        .and_then(|intro| scene_transition_fact(intro, kind))
         .map(|text| {
             let id = facts.len();
             facts.push(Fact { text, actor: None });
@@ -417,7 +638,11 @@ pub(crate) fn from_turn(
         });
     if facts.is_empty() {
         let text = if kind == PrimaryPostKind::MandatoryChoice {
-            "Маршрут предстоит выбрать голосованием."
+            if is_solo {
+                "Предстоит выбрать дальнейший маршрут."
+            } else {
+                "Маршрут предстоит выбрать голосованием."
+            }
         } else {
             "Отряд может продолжить действия."
         };
@@ -591,9 +816,9 @@ impl StoryInput {
             })
             .unwrap_or_else(|| {
                 let lines = if let Some(req) = self.required_fact {
-                    vec![self.facts[req].text.clone()]
+                    vec![sanitize_fallback_line(&self.facts[req].text)]
                 } else if let Some(id) = self.setting_fact {
-                    vec![self.facts[id].text.clone()]
+                    vec![sanitize_fallback_line(&self.facts[id].text)]
                 } else {
                     vec!["Итоги сохранены в подробностях.".to_owned()]
                 };
@@ -982,7 +1207,7 @@ mod tests {
             ),
         ];
         for (ev, expected) in cases {
-            let fact = event_fact(&ev, &party, &actors).expect("fact");
+            let fact = event_fact(&ev, &party, &actors, ["", ""]).expect("fact");
             assert_eq!(fact.text, expected);
             assert!(!fact.text.contains('?'), "{}", fact.text);
         }
@@ -997,5 +1222,197 @@ mod tests {
             !out.mechanics
                 .contains(&"Лира: -2 HP, осталось 3.".to_owned())
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn storyteller_74_59_solo_clock_choice_facts_and_clean_fallback() {
+        use dnd_domain::window::{
+            TieBreaker, VoteOption, VoteWindowState, WindowId, WindowKind, WindowStatus,
+        };
+
+        let cid = dnd_domain::model::CampaignId("c1".into());
+        let ch_id = CharacterId("h1".into());
+        let mut sheet = dnd_rules::pregens::build_pregen(
+            dnd_rules::pregens::PregenArchetype::Fighter,
+            ch_id.clone(),
+            cid.clone(),
+            UserId(1),
+        );
+        sheet.name = "Лира".into();
+        let party = BTreeMap::from([(ch_id.clone(), sheet)]);
+        let actors = HashSet::from([UserId(1)]);
+
+        let make_closed = |users: &[i64]| ActionWindow {
+            id: WindowId("w-closed".into()),
+            campaign_id: cid.clone(),
+            scene_id: "west-arch".into(),
+            kind: WindowKind::Vote,
+            status: WindowStatus::Closed,
+            opens_at_ms: 1_000,
+            deadline_ms: 2_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: users
+                .iter()
+                .map(|&u| (UserId(u), PlayerSlotState::Pending))
+                .collect(),
+            vote: Some(VoteWindowState {
+                prompt: "Куда идти?".into(),
+                options: vec![VoteOption {
+                    id: "a".into(),
+                    label: "Темный ход".into(),
+                    hint: None,
+                }],
+                votes: BTreeMap::new(),
+                tie_breaker: TieBreaker::CaptainThenRandom,
+                extended_once: false,
+                resolved_winner: Some("a".into()),
+            }),
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
+        };
+        let make_res = || WindowResolution {
+            window_id: WindowId("w-closed".into()),
+            campaign_id: cid.clone(),
+            narration: String::new(),
+            roll_summaries: Vec::new(),
+            next_scene_id: "ambush".into(),
+            next_window: None,
+            is_campaign_finished: false,
+            state_changes: Vec::new(),
+            next_scene_intro: None,
+            summary: None,
+            outbox_delivery_id: None,
+            delivered_secrets: Vec::new(),
+            leveled_up_users: Vec::new(),
+            advanced_to_act: None,
+            turn_record_id: None,
+            next_scene_kind: None,
+            urgent_combat: false,
+            nearest_counter: None,
+            post_decision: None,
+            public_story: None,
+            card_version: 0,
+            finish_outcome: None,
+            finale_summary: None,
+            choice_facts: Vec::new(),
+            clock_shift: None,
+            campaign_tone: dnd_domain::model::CampaignTone::Classic,
+        };
+
+        let solo_in = from_turn(&make_res(), &make_closed(&[1]), &[], &party);
+        assert!(
+            solo_in
+                .facts
+                .iter()
+                .any(|f| f.text == "Выбран маршрут «Темный ход».")
+        );
+        assert!(
+            !solo_in
+                .facts
+                .iter()
+                .any(|f| f.text.contains("Отряд выбрал"))
+        );
+
+        let group_in = from_turn(&make_res(), &make_closed(&[1, 2]), &[], &party);
+        assert!(
+            group_in
+                .facts
+                .iter()
+                .any(|f| f.text == "Отряд выбрал маршрут «Темный ход».")
+        );
+
+        let mut shift_res = make_res();
+        let shift_text = "Часы ритуала (1/4). Банды перекрывают переулки.";
+        shift_res.clock_shift = Some(shift_text.into());
+        let events = vec![(
+            GameEvent::ClockAdvanced {
+                campaign_id: cid.clone(),
+                clock_name: "Часы ритуала".into(),
+                new_value: 1,
+                max_value: 4,
+                reason: "Шум".into(),
+            },
+            1_500,
+        )];
+        let shift_in = from_turn(&shift_res, &make_closed(&[1]), &events, &party);
+        assert_eq!(
+            shift_in
+                .facts
+                .iter()
+                .filter(|f| f.text == shift_text)
+                .count(),
+            1
+        );
+        assert!(
+            !shift_in
+                .mechanics
+                .iter()
+                .any(|m| m.contains("Часы ритуала: 1/4."))
+        );
+
+        let mut cf_res = make_res();
+        cf_res.choice_facts = vec!["[Закрыто: ambush] В нише засада.".into()];
+        let cf_in = from_turn(&cf_res, &make_closed(&[1]), &[], &party);
+        assert!(cf_in.facts.iter().any(|f| f.text == "В нише засада."));
+        assert!(!cf_in.facts.iter().any(|f| f.text.contains("[Закрыто:")));
+
+        let granted = GameEvent::ItemGranted {
+            campaign_id: cid.clone(),
+            character: ch_id.clone(),
+            item: dnd_domain::model::Item {
+                name: "Жетон стражи".into(),
+                quantity: 1,
+                notes: Some("Открывает проход через мост".into()),
+                is_key: true,
+                hook_id: Some("watch-badge".into()),
+                status: dnd_domain::model::ItemStatus::Active,
+            },
+        };
+        let granted_fact = event_fact(&granted, &party, &actors, ["", ""]).unwrap();
+        assert!(granted_fact.text.contains("Открывает проход через мост"));
+
+        let used = GameEvent::ItemUsed {
+            campaign_id: cid.clone(),
+            character: ch_id,
+            item_name: "Метка ворона".into(),
+            hook_id: Some("raven-seal".into()),
+            outcome: "[Уточнение] Ослабил печать алтаря".into(),
+        };
+        let used_fact = event_fact(&used, &party, &actors, ["", ""]).unwrap();
+        assert!(used_fact.text.contains("Применено"));
+        assert!(used_fact.text.contains("Ослабил печать алтаря"));
+        assert!(!used_fact.text.contains("[Уточнение]"));
+
+        let lead = GameEvent::LeadResolved {
+            campaign_id: cid,
+            lead_id: "raven-seal".into(),
+            hook_id: Some("raven-seal".into()),
+            outcome: "[Закрыто: raven-seal] Посланец пропустил отряд".into(),
+        };
+        let lead_fact = event_fact(&lead, &party, &actors, ["", ""]).unwrap();
+        assert!(lead_fact.text.contains("Зацепка сработала"));
+        assert!(!lead_fact.text.contains("[Закрыто:"));
+        assert!(event_fact(&lead, &party, &actors, ["Посланец пропустил отряд", ""]).is_none());
+
+        assert_eq!(
+            sanitize_fallback_line("[Уточнение] Error: LlmError tool_call"),
+            "Итоги сохранены в подробностях."
+        );
+        assert_eq!(
+            sanitize_fallback_line("{\"facts\":[0,99]}"),
+            "Итоги сохранены в подробностях."
+        );
+
+        let trans = scene_transition_fact(
+            "Вы вышли под западную арку. Слева темный ход, справа мост.",
+            PrimaryPostKind::Location,
+        )
+        .unwrap();
+        assert!(trans.contains("Вы вышли под западную арку."));
+        assert!(trans.contains("Слева темный ход, справа мост."));
     }
 }
