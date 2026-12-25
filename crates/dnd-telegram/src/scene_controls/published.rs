@@ -2,22 +2,23 @@
 
 use super::{answer_toast, scene_input_from_state};
 use crate::TgBot;
-use crate::bot::{BotContext, SHARED_BUTTON_USER, now_ms, short_token, stakes_buttons};
+use crate::bot::{BotContext, SHARED_BUTTON_USER, now_ms, short_token};
 use crate::delivery::callback_expiry_for_window;
 use crate::render::escape_html;
 use crate::target::{ChatTarget, send_text_html_reply};
 use dnd_domain::memory::{EntryKind, EpistemicEntry, EpistemicStatus};
-use dnd_domain::model::{CharacterSheet, UserId};
-use dnd_domain::scenario::{SceneId, SceneKind};
-use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowKind, WindowStatus};
-use dnd_engine::coordinator::{EngineError, SubmitOutcome};
+use dnd_domain::model::{Ability, CampaignProjection, CharacterSheet, Skill, UserId};
+use dnd_domain::scenario::{SceneId, SceneKind, SceneNode};
+use dnd_domain::window::{ActionWindow, PlayerSlotState, RollOutcome, WindowKind, WindowStatus};
+use dnd_engine::coordinator::EngineError;
 use dnd_engine::scene_actions::{
-    FreshLeadFact, SceneAction, SceneActionCategory, SceneActionInput, SceneActionValidation,
-    build_scene_actions, partition_scene_actions, validate_scene_action_click,
+    FreshLeadFact, QuickCheckSpec, SceneAction, SceneActionCategory, SceneActionInput,
+    SceneActionValidation, build_scene_actions, partition_scene_actions,
+    validate_scene_action_click,
 };
 use dnd_storage::UiCallback;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use std::sync::Arc;
 use teloxide::prelude::{Request as _, Requester as _};
 use teloxide::types::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode,
@@ -29,7 +30,6 @@ mod tests;
 
 const ACTION_PREFIX: &str = "sa:p:";
 const MORE_PREFIX: &str = "sm:p:";
-const STAKES_PREFIX: &str = "sa:s:";
 
 #[derive(Serialize, Deserialize)]
 struct PublishedMenu {
@@ -40,74 +40,266 @@ struct PublishedMenu {
     lead_id: Option<String>,
 }
 
+fn short_enemy_name(full: &str) -> String {
+    let first = full
+        .split_whitespace()
+        .next()
+        .unwrap_or(full)
+        .trim_end_matches(['.', ',', '!', '?', ':', ';', '"', '«', '»']);
+    crate::render::truncate_preview(&first.replace('ё', "е").replace('Ё', "Е"), 14)
+}
+
+fn path_fact(id: &str, label: String, action_text: String, qc: QuickCheckSpec) -> FreshLeadFact {
+    FreshLeadFact {
+        lead_id: id.into(),
+        label,
+        effect_tag: id.into(),
+        action_text,
+        one_shot: false,
+        no_risk: false,
+        condition_version: 1,
+        quick_check: Some(qc),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fixed_path(
+    id: &str,
+    label: &str,
+    action_text: &str,
+    ability: Ability,
+    skill: Skill,
+    dc: u8,
+    check_label: &str,
+    failure_cost: &str,
+) -> FreshLeadFact {
+    path_fact(
+        id,
+        label.into(),
+        action_text.into(),
+        QuickCheckSpec {
+            ability,
+            skill: Some(skill),
+            is_save: false,
+            adaptive_attack: false,
+            dc,
+            check_label: check_label.into(),
+            failure_cost: failure_cost.into(),
+        },
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 fn contextual_input(
     window: &ActionWindow,
     party: &[CharacterSheet],
-    kind: SceneKind,
+    scene: &SceneNode,
+    projection: Option<&CampaignProjection>,
 ) -> SceneActionInput {
     let mut input = scene_input_from_state(window, party);
     // Character inventories do not carry a public visibility flag or reliable charges.
     input.items.clear();
+    let enemies = match projection {
+        Some(p) if p.current_scene_id == window.scene_id => p.active_enemies.as_slice(),
+        Some(_) => &[],
+        None => scene.enemies.as_slice(),
+    };
+
+    if let Some((enemy, tel)) = enemies
+        .iter()
+        .filter(|e| e.is_alive())
+        .find_map(|e| e.telegraphed_attack.as_ref().map(|t| (e, t)))
+    {
+        input.urgent_defense_action = Some(SceneAction {
+            id: "dodge_tel".into(),
+            label: "Уклониться от удара".into(),
+            category: SceneActionCategory::Rescue,
+            effect_tag: "urgent_dodge".into(),
+            source_id: format!("tel:{}", enemy.id),
+            allowed_users: Vec::new(),
+            fallback_path: None,
+            one_shot: true,
+            no_risk: false,
+            urgent_defense: true,
+            condition_version: 1,
+            price_label: None,
+            expires_after_window: true,
+            action_text: format!("Уклоняюсь от атаки «{}» ({})", tel.name, enemy.name),
+            requires_item: None,
+            requires_min_charges: 0,
+            requires_spirit_present: false,
+            quick_check: Some(QuickCheckSpec {
+                ability: tel.save_ability,
+                skill: None,
+                is_save: true,
+                adaptive_attack: false,
+                dc: tel.save_dc,
+                check_label: "Спасбросок".into(),
+                failure_cost: format!("полный удар «{}»", tel.name),
+            }),
+        });
+    }
+
     let inspect = input.primary_paths.into_iter().next();
-    let paths: &[(&str, &str, &str)] = match kind {
-        SceneKind::Social => &[
-            (
-                "ask",
-                "Расспросить",
-                "Расспрашиваю собеседников о том, что здесь произошло.",
+    let first_alive = enemies.iter().find(|e| e.is_alive());
+    let paths: Vec<FreshLeadFact> = match scene.kind {
+        SceneKind::Combat | SceneKind::BossFinale => {
+            if let Some(enemy) = first_alive {
+                vec![
+                    path_fact(
+                        "strike",
+                        format!("Ударить ({})", short_enemy_name(&enemy.name)),
+                        format!("Атакую противника ({}) в открытую.", enemy.name),
+                        QuickCheckSpec {
+                            ability: Ability::Str,
+                            skill: None,
+                            is_save: false,
+                            adaptive_attack: true,
+                            dc: enemy.ac.clamp(10, 16),
+                            check_label: "Атака".into(),
+                            failure_cost: format!("ответный удар ({})", enemy.name),
+                        },
+                    ),
+                    path_fact(
+                        "flank",
+                        "Маневр в брешь".into(),
+                        format!("Ищу брешь в защите ({}) и захожу с фланга.", enemy.name),
+                        QuickCheckSpec {
+                            ability: Ability::Dex,
+                            skill: Some(Skill::Acrobatics),
+                            is_save: false,
+                            adaptive_attack: false,
+                            dc: enemy.ac.saturating_sub(1).clamp(10, 15),
+                            check_label: "Акробатика".into(),
+                            failure_cost: "потеря позиции под ударом".into(),
+                        },
+                    ),
+                ]
+            } else {
+                vec![
+                    fixed_path(
+                        "press",
+                        "Занять позицию",
+                        "Занимаю выгодную позицию перед угрозой.",
+                        Ability::Str,
+                        Skill::Athletics,
+                        11,
+                        "Атлетика",
+                        "потеря инициативы",
+                    ),
+                    fixed_path(
+                        "scan",
+                        "Найти засаду",
+                        "Проверяю укрытия и пути отхода.",
+                        Ability::Wis,
+                        Skill::Perception,
+                        12,
+                        "Внимательность",
+                        "упущенная деталь",
+                    ),
+                ]
+            }
+        }
+        SceneKind::Social => vec![
+            fixed_path(
+                "press_npc",
+                "Разговорить зал",
+                "Вытягиваю у очевидцев конкретные имена и детали.",
+                Ability::Cha,
+                Skill::Persuasion,
+                11,
+                "Убеждение",
+                "собеседники замыкаются",
             ),
-            (
-                "offer",
-                "Предложить помощь",
-                "Спрашиваю, нужна ли присутствующим помощь.",
+            fixed_path(
+                "spot_tell",
+                "Поймать на лжи",
+                "Слежу за жестами и ищу скрытую улику рядом.",
+                Ability::Wis,
+                Skill::Insight,
+                12,
+                "Проницательность",
+                "лишние подозрения",
             ),
         ],
-        SceneKind::Combat | SceneKind::BossFinale => &[
-            (
-                "cover",
-                "Искать укрытие",
-                "Ищу укрытие от противников поблизости.",
+        SceneKind::Chase => vec![
+            fixed_path(
+                "shortcut",
+                "Срезать угол",
+                "Рву вперед через опасный срез, чтобы сократить дистанцию.",
+                Ability::Dex,
+                Skill::Acrobatics,
+                12,
+                "Акробатика",
+                "ушиб на бегу",
             ),
-            (
-                "threat",
-                "Оценить угрозу",
-                "Пытаюсь понять, откуда исходит главная угроза.",
+            fixed_path(
+                "intercept",
+                "Перехватить цель",
+                "Читаю маршрут и иду наперерез беглецу.",
+                Ability::Wis,
+                Skill::Perception,
+                13,
+                "Внимательность",
+                "цель отрывается на шаг",
             ),
         ],
-        SceneKind::Chase => &[(
-            "shortcut",
-            "Искать срез",
-            "Ищу короткий путь, чтобы сократить расстояние в погоне.",
-        )],
-        SceneKind::Heist => &[(
-            "sneak",
-            "Красться дальше",
-            "Продвигаюсь дальше, стараясь остаться незамеченным.",
-        )],
-        SceneKind::Rest => &[(
+        SceneKind::Heist => vec![
+            fixed_path(
+                "sneak",
+                "Скользнуть в тени",
+                "Пробираюсь мимо охраны в слепой зоне.",
+                Ability::Dex,
+                Skill::Stealth,
+                12,
+                "Скрытность",
+                "рост тревоги",
+            ),
+            fixed_path(
+                "bypass",
+                "Вскрыть обход",
+                "Ищу черный ход, засов или слабый узел.",
+                Ability::Dex,
+                Skill::SleightOfHand,
+                12,
+                "Ловкость рук",
+                "шум у преграды",
+            ),
+        ],
+        SceneKind::Explore => vec![
+            fixed_path(
+                "search_clue",
+                "Найти улику",
+                "Обыскиваю ключевые точки сцены в поисках зацепки.",
+                Ability::Int,
+                Skill::Investigation,
+                11,
+                "Расследование",
+                "потеря времени",
+            ),
+            fixed_path(
+                "push_ahead",
+                "Пробиться дальше",
+                "Решительно веду отряд вперед к следующему рубежу.",
+                Ability::Str,
+                Skill::Athletics,
+                12,
+                "Атлетика",
+                "шум и усталость",
+            ),
+        ],
+        SceneKind::Rest => vec![fixed_path(
             "watch",
             "Держать дозор",
-            "Встаю на дозор, пока остальные отдыхают.",
-        )],
-        SceneKind::Explore => &[(
-            "advance",
-            "Идти дальше",
-            "Осторожно продвигаюсь дальше и слежу за обстановкой.",
+            "Встаю на дозор, пока отряд переводит дух.",
+            Ability::Wis,
+            Skill::Perception,
+            10,
+            "Внимательность",
+            "тревожный шорох у лагеря",
         )],
     };
-    input.primary_paths = paths
-        .iter()
-        .map(|(id, label, text)| FreshLeadFact {
-            lead_id: (*id).into(),
-            label: (*label).into(),
-            effect_tag: (*id).into(),
-            action_text: (*text).into(),
-            one_shot: false,
-            no_risk: false,
-            condition_version: 1,
-        })
-        .chain(inspect)
-        .collect();
+    input.primary_paths = paths.into_iter().chain(inspect).collect();
     input
 }
 
@@ -122,18 +314,34 @@ async fn load_input(
         .await
         .ok()?;
     let scene = graph.scenes.get(&SceneId(window.scene_id.clone()))?;
-    Some(contextual_input(window, party, scene.kind))
+    let projection = match ctx
+        .coordinator
+        .storage
+        .get_campaign_projection(&window.campaign_id)
+        .await
+    {
+        Ok(proj) => proj,
+        Err(err) => {
+            tracing::warn!(
+                campaign_id = %window.campaign_id.0,
+                error = %err,
+                "failed to load campaign projection for scene buttons"
+            );
+            return None;
+        }
+    };
+    Some(contextual_input(window, party, scene, projection.as_ref()))
 }
 
 fn button(token: &str, index: usize, action: &SceneAction) -> InlineKeyboardButton {
     let short: String = action
         .label
         .split_whitespace()
-        .take(2)
+        .take(3)
         .map(|word| word.trim_end_matches(':'))
         .collect::<Vec<_>>()
         .join(" ");
-    let label = crate::render::truncate_preview(&short.replace('ё', "е").replace('Ё', "Е"), 22);
+    let label = crate::render::truncate_preview(&short.replace('ё', "е").replace('Ё', "Е"), 26);
     InlineKeyboardButton::callback(label, format!("{ACTION_PREFIX}{token}:{index}"))
 }
 
@@ -166,10 +374,19 @@ fn add_public_lead(input: &mut SceneActionInput, entry: &EpistemicEntry) {
         lead_id: format!("l{}", dnd_storage::short_window_hash(&entry.id)),
         label: "Проверить улику".into(),
         effect_tag: "check_lead".into(),
-        action_text: format!("Проверяю открытую зацепку: {}", entry.text),
+        action_text: format!("Проверяю открытую зацепку ({}).", entry.text),
         one_shot: false,
         no_risk: false,
         condition_version: 1,
+        quick_check: Some(QuickCheckSpec {
+            ability: Ability::Int,
+            skill: Some(Skill::Investigation),
+            is_save: false,
+            adaptive_attack: false,
+            dc: 11,
+            check_label: "Расследование".into(),
+            failure_cost: "зацепка ускользает".into(),
+        }),
     });
 }
 
@@ -197,7 +414,8 @@ pub(crate) async fn publish_keyboard(
     } else {
         None
     };
-    let part = partition_scene_actions(None, build_scene_actions(&input));
+    let urgent = input.urgent_defense_action.take();
+    let part = partition_scene_actions(urgent, build_scene_actions(&input));
     let shared_count = usize::from(part.urgent_defense.is_some()) + part.shared_top.len();
     let menu = PublishedMenu {
         window_id: window.id.0.clone(),
@@ -260,31 +478,27 @@ fn can_use(action: &SceneAction, user: UserId, input: &SceneActionInput) -> bool
 pub(super) async fn handle_callback(
     bot: &TgBot,
     q: &CallbackQuery,
-    ctx: &BotContext,
+    ctx: &Arc<BotContext>,
     data: &str,
     user: UserId,
 ) -> bool {
+    if data.starts_with("sa:s:") {
+        answer_toast(bot, ctx, q, "Эта карточка устарела.", false).await;
+        return true;
+    }
     let request = if let Some(token) = data.strip_prefix(MORE_PREFIX) {
-        Some((token, None, false))
-    } else if let Some((token, index)) = data
-        .strip_prefix(ACTION_PREFIX)
-        .and_then(|s| s.split_once(':'))
-    {
-        index
-            .parse::<usize>()
-            .ok()
-            .map(|index| (token, Some(index), false))
+        Some((token, None))
     } else {
-        data.strip_prefix(STAKES_PREFIX)
+        data.strip_prefix(ACTION_PREFIX)
             .and_then(|s| s.split_once(':'))
-            .and_then(|(token, branch)| {
-                branch
+            .and_then(|(token, index)| {
+                index
                     .parse::<usize>()
                     .ok()
-                    .map(|branch| (token, Some(branch), true))
+                    .map(|index| (token, Some(index)))
             })
     };
-    let Some((token, index, stakes_view)) = request else {
+    let Some((token, index)) = request else {
         return false;
     };
     let Some(msg) = q.message.as_ref().and_then(|msg| msg.regular_message()) else {
@@ -321,10 +535,6 @@ pub(super) async fn handle_callback(
         || window.kind != WindowKind::Action
     {
         answer_toast(bot, ctx, q, "Этот ход уже закрыт.", false).await;
-        return true;
-    }
-    if stakes_view {
-        show_stakes(bot, q, ctx, target, user, &cb, &window, index == Some(1)).await;
         return true;
     }
     let Ok(menu) = serde_json::from_value::<PublishedMenu>(cb.payload) else {
@@ -384,7 +594,8 @@ pub(super) async fn handle_callback(
             submit(bot, q, ctx, target, msg.id, &window, user, hero, action).await;
         }
     } else {
-        let part = partition_scene_actions(None, build_scene_actions(&input));
+        let urgent = input.urgent_defense_action.take();
+        let part = partition_scene_actions(urgent, build_scene_actions(&input));
         let mut extra: Vec<SceneAction> = part
             .more_menu
             .into_iter()
@@ -509,299 +720,182 @@ pub(super) async fn handle_callback(
 async fn submit(
     bot: &TgBot,
     q: &CallbackQuery,
-    ctx: &BotContext,
+    ctx: &Arc<BotContext>,
     target: ChatTarget,
     reply: MessageId,
     window: &ActionWindow,
     user: UserId,
-    hero: &str,
+    _hero: &str,
     action: &SceneAction,
 ) {
     let ui_t0 = std::time::Instant::now();
     let party = crate::active_party_size(window);
-    answer_toast(bot, ctx, q, "Проверяем действие…", false).await;
+    let outcome = match ctx
+        .coordinator
+        .execute_quick_scene_action(&window.campaign_id, &window.id, user, action, now_ms())
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(EngineError::QuickActionSlotTaken) => {
+            answer_toast(bot, ctx, q, "У вас уже есть заявка на этот ход.", false).await;
+            return;
+        }
+        Err(EngineError::QuickActionInFlight) => {
+            answer_toast(bot, ctx, q, "Уже бросаем кубик…", false).await;
+            return;
+        }
+        Err(EngineError::InvalidToolArgs(msg)) => {
+            answer_toast(bot, ctx, q, &msg, true).await;
+            return;
+        }
+        Err(EngineError::NoOpenWindow) => {
+            answer_toast(bot, ctx, q, "Этот ход уже закрыт.", false).await;
+            return;
+        }
+        Err(error) => {
+            answer_toast(
+                bot,
+                ctx,
+                q,
+                "Не удалось выполнить действие. Попробуйте еще раз.",
+                false,
+            )
+            .await;
+            let _ = crate::bot::report_error_with_ctx(bot, target, ctx, error).await;
+            return;
+        }
+    };
+
+    let (toast, html) = if let (Some(roll), Some(dc), Some(verdict)) =
+        (&outcome.roll, outcome.stakes.dc, outcome.outcome)
+    {
+        let (emoji, tag) = match verdict {
+            RollOutcome::CriticalSuccess => ("💥", "КРИТ!"),
+            RollOutcome::FullSuccess => ("🎲", "ЕСТЬ!"),
+            RollOutcome::PartialSuccess => ("🎲", "С ЦЕНОЙ"),
+            RollOutcome::Failure => ("🎲", "МИМО"),
+        };
+        let risk = match verdict {
+            RollOutcome::PartialSuccess | RollOutcome::Failure
+                if !outcome.stakes.failure_cost.trim().is_empty() =>
+            {
+                format!(
+                    " · Риск: {}",
+                    escape_html(outcome.stakes.failure_cost.trim())
+                )
+            }
+            _ => String::new(),
+        };
+        let wait = if outcome.waiting_names.is_empty() {
+            String::new()
+        } else {
+            let joined = outcome
+                .waiting_names
+                .iter()
+                .map(|n| escape_html(n))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("\n<i>Ждем ход от {joined}</i>")
+        };
+        let card = format!(
+            "{emoji} <b>{}</b> · <b>{}</b> против {dc} · <b>{tag}</b>\n{} (<code>{}</code>){risk}{wait}",
+            escape_html(&outcome.hero_name),
+            roll.total,
+            escape_html(&action.action_text),
+            escape_html(&roll.to_string()),
+        );
+        (format!("🎲 {} против {dc} · {tag}", roll.total), card)
+    } else {
+        let wait = if outcome.waiting_names.is_empty() {
+            String::new()
+        } else {
+            let joined = outcome
+                .waiting_names
+                .iter()
+                .map(|n| escape_html(n))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("\n<i>Ждем ход от {joined}</i>")
+        };
+        (
+            format!("✅ {}", action.label),
+            format!(
+                "✅ <b>{}</b> · {}{wait}",
+                escape_html(&outcome.hero_name),
+                escape_html(&action.action_text),
+            ),
+        )
+    };
+
+    answer_toast(bot, ctx, q, &toast, false).await;
     ctx.metrics.record_play_stage_duration(
         dnd_telemetry::GameModeLabel::D20,
         party,
         dnd_telemetry::PlayStageLabel::UiReply,
         ui_t0.elapsed().as_secs_f64(),
     );
-    let (action_rev, stakes) = match ctx
-        .coordinator
-        .submit_scene_action(
-            &window.campaign_id,
-            &window.id,
-            user,
-            action.action_text.clone(),
-            now_ms(),
-        )
-        .await
-    {
-        Ok(SubmitOutcome::ActionRecorded {
-            action_rev, stakes, ..
-        }) => (action_rev, stakes),
-        Err(EngineError::QuickActionSlotTaken) => return,
-        Err(EngineError::QuickActionInFlight) => {
-            answer_toast(bot, ctx, q, "Уже проверяем действие…", false).await;
-            return;
-        }
-        Err(error) => {
-            let _ = crate::bot::report_error_with_ctx(bot, target, ctx, error).await;
-            return;
-        }
-        Ok(_) => {
-            let _ = send_text_html_reply(
-                bot,
-                &ctx.metrics,
-                target,
-                "Не удалось принять действие.",
-                None,
-                Some(reply),
-            )
-            .await;
-            return;
-        }
-    };
-    let is_private = target.chat_id.0 > 0;
-    let Ok(keyboard) =
-        confirmation_keyboard(ctx, window, user, action_rev, reply, &stakes, !is_private).await
-    else {
-        let _ = ctx
-            .coordinator
-            .cancel_unconfirmed_action(
-                &window.campaign_id,
-                &window.id,
-                user,
-                Some(action_rev),
-                Some(0),
-                now_ms(),
-            )
-            .await;
-        let _ = send_text_html_reply(
-            bot,
-            &ctx.metrics,
-            target,
-            "Не удалось открыть карточку. Попробуйте еще раз.",
-            None,
-            Some(reply),
-        )
-        .await;
-        return;
-    };
-    let mut text = format!(
-        "<b>{}</b> · Заявка принята\n{}",
-        escape_html(hero),
-        escape_html(&action.action_text)
-    );
-    if is_private {
-        text.push('\n');
-        text.push_str(&crate::render::format_stakes_card(
-            Some(hero),
-            &stakes,
-            stakes.requires_roll() && !stakes.safe_fallback.trim().is_empty(),
-        ));
-    } else if stakes.requires_roll() {
-        text.push_str("\nОткройте условия перед подтверждением.");
+    ctx.metrics.record_turn_submitted();
+    if let Some(roll) = &outcome.roll {
+        ctx.metrics
+            .record_roll(crate::render::extract_natural_d20(roll));
     }
-    if let Ok(sent) = send_text_html_reply(
-        bot,
-        &ctx.metrics,
-        target,
-        &text,
-        Some(keyboard),
-        Some(reply),
-    )
-    .await
-    {
-        ctx.stakes_messages.lock().await.insert(
-            (window.campaign_id.clone(), user, window.id.clone()),
-            sent.id,
-        );
-        ctx.metrics.record_turn_submitted();
+    ctx.metrics.record_play_event(
+        dnd_telemetry::GameModeLabel::D20,
+        party,
+        dnd_telemetry::InputSourceLabel::SceneButton,
+        dnd_telemetry::PlayEventLabel::ProposalSelected,
+    );
+    if crate::bot::should_record_slot_started(false, false, outcome.action_rev) {
         ctx.metrics.record_play_event(
             dnd_telemetry::GameModeLabel::D20,
             party,
             dnd_telemetry::InputSourceLabel::SceneButton,
-            dnd_telemetry::PlayEventLabel::ProposalSelected,
+            dnd_telemetry::PlayEventLabel::SlotStarted,
         );
-        if crate::bot::should_record_slot_started(false, false, action_rev) {
-            ctx.metrics.record_play_event(
-                dnd_telemetry::GameModeLabel::D20,
-                party,
-                dnd_telemetry::InputSourceLabel::SceneButton,
-                dnd_telemetry::PlayEventLabel::SlotStarted,
-            );
-        }
-        dnd_telemetry::log_biz_event(
-            "turn_submitted",
-            target.chat_id.0,
-            None,
-            Some(&window.campaign_id.0),
-            "source=scene_button",
-        );
-    } else {
-        let _ = ctx
-            .coordinator
-            .cancel_unconfirmed_action(
-                &window.campaign_id,
-                &window.id,
-                user,
-                Some(action_rev),
-                Some(0),
-                now_ms(),
-            )
-            .await;
-        tracing::warn!(
-            outcome = "card_send_failed",
-            "quick action card send failed; rolled back"
-        );
-        let _ = send_text_html_reply(
-            bot,
-            &ctx.metrics,
-            target,
-            "Не удалось открыть карточку. Попробуйте еще раз.",
-            None,
-            Some(reply),
-        )
-        .await;
     }
-}
-
-async fn confirmation_keyboard(
-    ctx: &BotContext,
-    window: &ActionWindow,
-    user: UserId,
-    action_rev: u32,
-    reply: MessageId,
-    stakes: &dnd_domain::window::StakesProposal,
-    private_stakes: bool,
-) -> dnd_storage::Result<InlineKeyboardMarkup> {
-    let expiry = callback_expiry_for_window(window, now_ms());
-    let controls = stakes_buttons(
-        ctx,
-        &window.campaign_id,
-        &window.id,
-        user,
-        action_rev,
-        reply,
-        stakes,
-        expiry,
-        private_stakes,
-    )
-    .await?;
-    if !stakes.requires_roll() {
-        return Ok(InlineKeyboardMarkup::new(vec![controls]));
-    }
-    let token = short_token();
-    ctx.coordinator
+    ctx.metrics.record_play_event(
+        dnd_telemetry::GameModeLabel::D20,
+        party,
+        dnd_telemetry::InputSourceLabel::SceneButton,
+        dnd_telemetry::PlayEventLabel::SlotConfirmed,
+    );
+    let _ = ctx
+        .coordinator
         .storage
-        .put_ui_callback(&UiCallback {
-            token: token.clone(),
-            campaign_id: window.campaign_id.clone(),
-            user_id: user,
-            action_kind: "scene_stakes".into(),
-            expires_at_ms: expiry,
-            payload: json!({"window_id": window.id.0, "action_rev": action_rev}),
-        })
-        .await?;
-    let mut previews = vec![InlineKeyboardButton::callback(
-        "Цена риска",
-        format!("{STAKES_PREFIX}{token}:0"),
-    )];
-    if controls.len() > 1 {
-        previews.push(InlineKeyboardButton::callback(
-            "Условия обхода",
-            format!("{STAKES_PREFIX}{token}:1"),
-        ));
-    }
-    Ok(InlineKeyboardMarkup::new(vec![previews, controls]))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn show_stakes(
-    bot: &TgBot,
-    q: &CallbackQuery,
-    ctx: &BotContext,
-    target: ChatTarget,
-    user: UserId,
-    cb: &UiCallback,
-    window: &ActionWindow,
-    safe: bool,
-) {
-    if cb.user_id != user || cb.action_kind != "scene_stakes" {
-        answer_toast(
-            bot,
-            ctx,
-            q,
-            "Эта карточка принадлежит другому игроку.",
-            false,
+        .increment_chat_activity(
+            target.chat_id.0,
+            1,
+            i64::from(outcome.roll.is_some()),
+            0,
+            now_ms(),
         )
         .await;
-        return;
-    }
-    if cb.payload["window_id"] == window.id.0
-        && let Some(PlayerSlotState::ActionRecorded {
-            stakes: Some(stakes),
-            action_rev,
-            source_message_id: 0,
-            ready: false,
-            ..
-        }) = window.slots.get(&user)
-        && cb.payload["action_rev"] == *action_rev
+    dnd_telemetry::log_biz_event(
+        "turn_submitted",
+        target.chat_id.0,
+        None,
+        Some(&window.campaign_id.0),
+        "source=scene_button_one_tap",
+    );
+
+    if let Err(err) =
+        send_text_html_reply(bot, &ctx.metrics, target, &html, None, Some(reply)).await
     {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(label) = stakes.check_label.as_deref() {
-            parts.push(label.to_owned());
-        }
-        if let Some(formula) = &stakes.formula {
-            parts.push(formula.to_string());
-        }
-        if let Some(dc) = stakes.dc {
-            parts.push(format!("DC {dc}"));
-        }
-        parts.push(if safe {
-            stakes.safe_fallback.clone()
-        } else if stakes.failure_cost.trim().is_empty() {
-            "Конкретное последствие провала не указано.".to_owned()
-        } else {
-            stakes.failure_cost.clone()
-        });
-        let plain = parts.join("\n");
-        if plain.encode_utf16().count() <= 200 {
-            answer_toast(bot, ctx, q, &plain, true).await;
-        } else {
-            let sent = bot
-                .send_ephemeral_message(
-                    EphemeralMessageParameters::for_callback_query(q.id.clone()),
-                    escape_html(&plain),
-                )
-                .chat_id(target.chat_id)
-                .parse_mode(ParseMode::Html)
-                .send()
-                .await;
-            let delivered = match sent {
-                Ok(m) if m.is_ephemeral() => true,
-                Ok(non_eph) => {
-                    if non_eph.message_id.0 > 0 {
-                        let _ = crate::observe_tg(
-                            &ctx.metrics,
-                            "deleteMessage",
-                            bot.delete_message(target.chat_id, non_eph.message_id)
-                                .send(),
-                        )
-                        .await;
-                    }
-                    false
-                }
-                Err(_) => false,
-            };
-            if delivered {
-                answer_toast(bot, ctx, q, "", false).await;
-            } else {
-                answer_toast(bot, ctx, q, &plain, true).await;
-            }
-        }
-    } else {
-        answer_toast(bot, ctx, q, "Эта карточка устарела.", false).await;
+        tracing::warn!(
+            campaign_id = %window.campaign_id.0,
+            error = %err,
+            "failed to send one-tap roll reply card"
+        );
+    }
+    if outcome.ready_to_resolve {
+        crate::delivery::spawn_window_resolution(
+            bot.clone(),
+            target,
+            ctx.clone(),
+            window.campaign_id.clone(),
+            outcome.window.id.clone(),
+            None,
+            "resolved",
+        );
     }
 }

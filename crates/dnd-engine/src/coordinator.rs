@@ -129,6 +129,41 @@ impl Drop for ChatGenerationGuard<'_> {
     }
 }
 
+/// Result of executing a 1-tap scene button without an LLM round trip.
+#[derive(Debug, Clone)]
+pub struct QuickSceneActionOutcome {
+    pub window: ActionWindow,
+    pub action_rev: u32,
+    pub stakes: StakesProposal,
+    pub roll: Option<RollResult>,
+    pub outcome: Option<RollOutcome>,
+    pub hero_name: String,
+    pub waiting_names: Vec<String>,
+    pub ready_to_resolve: bool,
+}
+
+fn adaptive_quick_check(
+    hero: Option<&CharacterSheet>,
+) -> (dnd_domain::model::Ability, Option<dnd_domain::model::Skill>) {
+    use dnd_domain::model::{Ability, Skill};
+    let best = hero
+        .and_then(|h| {
+            [Ability::Str, Ability::Dex, Ability::Int, Ability::Wis]
+                .into_iter()
+                .max_by_key(|a| h.abilities.ability(*a))
+        })
+        .unwrap_or(Ability::Str);
+    let candidate = match best {
+        Ability::Str => Some(Skill::Athletics),
+        Ability::Dex => Some(Skill::Acrobatics),
+        Ability::Int => Some(Skill::Arcana),
+        Ability::Wis => Some(Skill::Perception),
+        Ability::Con | Ability::Cha => None,
+    };
+    let skill = candidate.filter(|s| hero.is_some_and(|h| h.skill_proficiencies.contains(s)));
+    (best, skill)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum SubmitOutcome {
@@ -1718,6 +1753,218 @@ impl TurnCoordinator {
             .await
     }
 
+    /// Execute a grounded scene button in one tap with deterministic stakes and zero LLM round trip.
+    #[allow(clippy::too_many_lines)]
+    pub async fn execute_quick_scene_action(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        user: UserId,
+        action: &crate::scene_actions::SceneAction,
+        now_ms: u64,
+    ) -> Result<QuickSceneActionOutcome, EngineError> {
+        let _guard =
+            QuickActionGuard::acquire(&self.quick_action_inflight, window_id.0.clone(), user)
+                .ok_or(EngineError::QuickActionInFlight)?;
+        let campaign = self.load_campaign(campaign_id).await?;
+        Self::require_member(&campaign, user)?;
+        if !action.allowed_users.is_empty() && !action.allowed_users.contains(&user) {
+            return Err(EngineError::InvalidToolArgs(
+                "Это действие доступно другому участнику отряда.".into(),
+            ));
+        }
+        let party = self.storage.list_characters(campaign_id).await?;
+        let hero = party.iter().find(|c| c.owner == user);
+        if hero.is_some_and(CharacterSheet::is_unconscious) {
+            return Err(EngineError::InvalidToolArgs(
+                "Герой без сознания (0 HP) не может действовать самостоятельно.".into(),
+            ));
+        }
+        let prev_summary = self
+            .storage
+            .get_latest_episode_summary(campaign_id)
+            .await
+            .ok()
+            .flatten();
+        let ruleset = create_ruleset(campaign.settings.ruleset);
+        let stakes = if action.no_risk {
+            StakesProposal {
+                understood_intent: action.action_text.clone(),
+                check_label: None,
+                formula: None,
+                formula_breakdown: None,
+                difficulty_label: None,
+                dc: None,
+                failure_cost: String::new(),
+                safe_fallback: String::new(),
+                message_id: Some(0),
+                leverage_label: None,
+                leverage_hook_id: None,
+                is_save: false,
+                chosen_branch: StakesChoice::RiskyRoll,
+            }
+        } else {
+            let Some(spec) = &action.quick_check else {
+                return Err(EngineError::InvalidToolArgs(
+                    "Для этого действия нужна проверка мастера.".into(),
+                ));
+            };
+            let (ability, skill) = if spec.adaptive_attack {
+                adaptive_quick_check(hero)
+            } else {
+                (spec.ability, spec.skill)
+            };
+            let check_label = if spec.check_label.trim().is_empty() {
+                "Проверка".to_owned()
+            } else {
+                spec.check_label.clone()
+            };
+            let ability_code = serde_json::to_value(ability).unwrap_or(json!("str"));
+            let skill_code = skill.map_or(Value::Null, |s| {
+                serde_json::to_value(s).unwrap_or(Value::Null)
+            });
+            let dc_val = if spec.is_save {
+                spec.dc
+            } else {
+                spec.dc.clamp(8, 19)
+            };
+            let args = json!({
+                "understood_intent": action.action_text,
+                "check_label": check_label,
+                "ability": ability_code,
+                "skill": skill_code,
+                "is_save": spec.is_save,
+                "dc": dc_val,
+                "failure_cost": spec.failure_cost,
+                "safe_fallback": "",
+            });
+            let mut parsed = crate::stakes::parse_stakes(
+                &args,
+                0,
+                ruleset.as_ref(),
+                hero,
+                &party,
+                prev_summary.as_ref(),
+            );
+            if spec.is_save && spec.dc > 19 {
+                parsed.dc = Some(spec.dc);
+            }
+            parsed
+        };
+
+        let mut rolled_cache: Option<(Option<RollResult>, Option<RollOutcome>, bool)> = None;
+        let mut final_stakes = stakes.clone();
+        let hero_name = hero.map_or_else(|| format!("Игрок {}", user.0), |h| h.name.clone());
+
+        for attempt in 0..3 {
+            let mut window = self
+                .storage
+                .get_open_window(campaign_id)
+                .await?
+                .ok_or(EngineError::NoOpenWindow)?;
+            Self::check_quick_action_slot(&window, window_id, user, now_ms)?;
+            let (roll, outcome, aid_applied) = if let Some(cached) = &rolled_cache {
+                cached.clone()
+            } else {
+                let mut applied = false;
+                let fresh_proj = self
+                    .storage
+                    .get_campaign_projection(campaign_id)
+                    .await
+                    .unwrap_or(None);
+                let formula = if fresh_proj
+                    .as_ref()
+                    .is_some_and(|p| p.aided_users.contains_key(&user))
+                    && let Some(base) = stakes.formula.as_ref()
+                {
+                    match crate::v012::upgrade_formula_to_advantage(base) {
+                        Some(upgraded) => {
+                            applied = true;
+                            final_stakes.formula = Some(upgraded.clone());
+                            Some(upgraded)
+                        }
+                        None => stakes.formula.clone(),
+                    }
+                } else {
+                    stakes.formula.clone()
+                };
+                let r = formula.as_ref().map(DiceExpression::roll);
+                let o = r
+                    .as_ref()
+                    .and_then(|res| final_stakes.dc.map(|dc| classify_roll_outcome(res, dc)));
+                rolled_cache = Some((r.clone(), o, applied));
+                (r, o, applied)
+            };
+            window.record_action(
+                user,
+                action.action_text.clone(),
+                0,
+                Some(final_stakes.clone()),
+            )?;
+            let action_rev = window.slot_action_rev(user).unwrap_or(1);
+            if let Some(r) = &roll {
+                window.confirm_and_lock_roll(user, r.clone())?;
+            } else {
+                window.mark_ready(user)?;
+            }
+            match self.storage.upsert_window(&window).await {
+                Ok(saved) => {
+                    if let Some(r) = &roll
+                        && let Err(err) = self
+                            .record_roll_side_effects(
+                                campaign_id,
+                                user,
+                                r,
+                                outcome,
+                                aid_applied,
+                                now_ms,
+                            )
+                            .await
+                    {
+                        tracing::warn!(
+                            campaign_id = %campaign_id.0,
+                            user_id = user.0,
+                            error = %err,
+                            "post-commit roll side effects failed"
+                        );
+                    }
+                    let waiting_names: Vec<String> = saved
+                        .slots
+                        .iter()
+                        .filter(|(uid, state)| {
+                            **uid != user
+                                && !matches!(
+                                    state,
+                                    PlayerSlotState::Paused { .. }
+                                        | PlayerSlotState::ActionRecorded { ready: true, .. }
+                                )
+                        })
+                        .map(|(uid, _)| {
+                            party
+                                .iter()
+                                .find(|c| c.owner == *uid)
+                                .map_or_else(|| format!("Игрок {}", uid.0), |c| c.name.clone())
+                        })
+                        .collect();
+                    let ready_to_resolve = saved.can_close_early();
+                    return Ok(QuickSceneActionOutcome {
+                        window: saved,
+                        action_rev,
+                        stakes: final_stakes,
+                        roll,
+                        outcome,
+                        hero_name,
+                        waiting_names,
+                        ready_to_resolve,
+                    });
+                }
+                Err(StorageError::VersionConflict { .. }) if attempt < 2 => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(EngineError::NoOpenWindow)
+    }
+
     fn check_quick_action_slot(
         window: &ActionWindow,
         expected: &WindowId,
@@ -2402,61 +2649,15 @@ impl TurnCoordinator {
             match self.storage.upsert_window(&window).await {
                 Ok(saved) => {
                     if let Some(roll) = &rolled {
-                        let character = self
-                            .find_character_id_or_fallback(campaign_id, user)
-                            .await?;
-                        self.storage
-                            .append_event(
-                                &GameEvent::RollResolved {
-                                    campaign_id: campaign_id.clone(),
-                                    roll: RollId(unique_roll_id(now_ms, user)),
-                                    character,
-                                    total: roll.total,
-                                    success: outcome.map(RollOutcome::is_success),
-                                    outcome,
-                                    breakdown: roll.clone(),
-                                },
-                                now_ms,
-                            )
-                            .await?;
-                        // Consume party Aid once applied; award Inspiration on nat 20; queue complication on nat 1.
-                        let nat = roll.natural_d20();
-                        if let Ok(Some(mut proj)) =
-                            self.storage.get_campaign_projection(campaign_id).await
-                        {
-                            let mut proj_dirty = proj.aided_users.remove(&user).is_some();
-                            if nat == Some(1) {
-                                proj.complications_pending =
-                                    proj.complications_pending.saturating_add(1);
-                                proj_dirty = true;
-                            }
-                            if proj_dirty {
-                                let _ = self
-                                    .storage
-                                    .upsert_campaign_projection(campaign_id, &proj, now_ms)
-                                    .await;
-                            }
-                        }
-                        if nat == Some(20)
-                            && let Ok(mut sheets) = self.storage.list_characters(campaign_id).await
-                            && let Some(sheet) = sheets.iter_mut().find(|s| s.owner == user)
-                            && !sheet.inspiration
-                        {
-                            sheet.inspiration = true;
-                            let _ = self.storage.upsert_character(sheet).await;
-                            let _ = self
-                                .storage
-                                .append_event(
-                                    &GameEvent::InspirationChanged {
-                                        campaign_id: campaign_id.clone(),
-                                        user_id: user,
-                                        has_inspiration: true,
-                                        reason: "Критический успех (натуральная 20)!".to_owned(),
-                                    },
-                                    now_ms,
-                                )
-                                .await;
-                        }
+                        self.record_roll_side_effects(
+                            campaign_id,
+                            user,
+                            roll,
+                            outcome,
+                            true,
+                            now_ms,
+                        )
+                        .await?;
                     }
                     let ready_to_resolve = saved.can_close_early();
                     return Ok(RollLockOutcome {
@@ -2472,6 +2673,77 @@ impl TurnCoordinator {
             }
         }
         Err(EngineError::NoOpenWindow)
+    }
+
+    async fn record_roll_side_effects(
+        &self,
+        campaign_id: &CampaignId,
+        user: UserId,
+        roll: &RollResult,
+        outcome: Option<RollOutcome>,
+        consume_aid: bool,
+        now_ms: u64,
+    ) -> Result<(), EngineError> {
+        let character = self
+            .find_character_id_or_fallback(campaign_id, user)
+            .await?;
+        self.storage
+            .append_event(
+                &GameEvent::RollResolved {
+                    campaign_id: campaign_id.clone(),
+                    roll: RollId(unique_roll_id(now_ms, user)),
+                    character,
+                    total: roll.total,
+                    success: outcome.map(RollOutcome::is_success),
+                    outcome,
+                    breakdown: roll.clone(),
+                },
+                now_ms,
+            )
+            .await?;
+        // Consume party Aid only when advantage was actually applied; queue complication on nat 1.
+        let nat = roll.natural_d20();
+        if let Ok(Some(mut proj)) = self.storage.get_campaign_projection(campaign_id).await {
+            let mut proj_dirty = consume_aid && proj.aided_users.remove(&user).is_some();
+            if nat == Some(1) {
+                proj.complications_pending = proj.complications_pending.saturating_add(1);
+                proj_dirty = true;
+            }
+            if proj_dirty
+                && let Err(err) = self
+                    .storage
+                    .upsert_campaign_projection(campaign_id, &proj, now_ms)
+                    .await
+            {
+                tracing::warn!(
+                    campaign_id = %campaign_id.0,
+                    user_id = user.0,
+                    error = %err,
+                    "failed to persist roll side effects on projection"
+                );
+            }
+        }
+        if nat == Some(20)
+            && let Ok(mut sheets) = self.storage.list_characters(campaign_id).await
+            && let Some(sheet) = sheets.iter_mut().find(|s| s.owner == user)
+            && !sheet.inspiration
+        {
+            sheet.inspiration = true;
+            let _ = self.storage.upsert_character(sheet).await;
+            let _ = self
+                .storage
+                .append_event(
+                    &GameEvent::InspirationChanged {
+                        campaign_id: campaign_id.clone(),
+                        user_id: user,
+                        has_inspiration: true,
+                        reason: "Критический успех (натуральная 20)!".to_owned(),
+                    },
+                    now_ms,
+                )
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn confirm_and_roll_now(

@@ -71,9 +71,10 @@ async fn send_short_start(
         .await
         .map(|(_, intro)| intro)
         .unwrap_or_default();
-    let post = crate::short_post::render_short_start_with_tone(
+    let post = crate::short_post::render_short_start_for_window(
         &campaign.name,
         &player_intro,
+        window.opens_at_ms,
         window.deadline_ms,
         is_private,
         campaign.settings.tone,

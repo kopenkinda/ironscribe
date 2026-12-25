@@ -7,6 +7,7 @@ use dnd_engine::TurnCoordinator;
 use dnd_storage::{Storage, sqlite::SqliteStorage};
 use dnd_telemetry::Metrics;
 use serde_json::Value;
+use serde_json::json;
 use std::sync::Arc;
 use teloxide::{Bot, prelude::RequesterExt as _};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -48,6 +49,8 @@ async fn telegram_stub(
             }
         } else if path.ends_with("/editmessagereplymarkup") {
             json!({"message_id": payload["message_id"], "date": 1, "chat": chat, "text": "Карточка"})
+        } else if path.ends_with("/sendchataction") {
+            json!(true)
         } else {
             assert!(path.ends_with("/answercallbackquery"), "{path}");
             json!(true)
@@ -187,6 +190,17 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
             )
             .await
             .unwrap();
+        if chat_id > 0 {
+            api.ctx
+                .coordinator
+                .join_with_pregen(
+                    &campaign.id,
+                    UserId(11),
+                    dnd_rules::pregens::PregenArchetype::Fighter,
+                )
+                .await
+                .unwrap();
+        }
         crate::delivery::send_started_oneshot(
             &api.bot,
             target,
@@ -199,7 +213,7 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
         .await
         .unwrap();
         let published = api.requests().pop().unwrap();
-        let ask = find_button(&published, "Расспросить");
+        let ask = find_button(&published, "Разговорить зал");
         let more = find_button(&published, "Еще");
         api.click(more, 10, None).await;
         let reqs = api.requests();
@@ -246,29 +260,35 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
             .collect::<Vec<_>>();
         assert_eq!(cards.len(), 1, "{wire:?}");
         let card = cards[0];
-        assert!(card["text"].as_str().unwrap().contains("Заявка принята"));
-        assert!(card["text"].as_str().unwrap().contains(if chat_id < 0 {
-            "осматриваю сцену"
-        } else {
-            "Расспрашиваю собеседников"
-        }));
-        if chat_id < 0 {
-            assert!(!card.to_string().contains("ЛИЧНАЯ"));
-        } else {
-            assert!(card.to_string().contains("Ставки"));
-            assert!(card.to_string().contains("ЛИЧНАЯ ЦЕНА"));
-        }
-        assert!(find_button(card, "🎲 Рискнуть").starts_with(crate::CB_PREFIX_ROLL));
-        let price = find_button(card, "Цена риска");
-        api.click(price, 11, None).await;
-        assert!(!api.requests()[0].to_string().contains("ЛИЧНАЯ"));
-        api.click(price, 10, None).await;
+        let card_text = card["text"].as_str().unwrap();
         assert!(
-            api.requests()[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("ЛИЧНАЯ ЦЕНА")
+            card["reply_markup"].is_null(),
+            "1-tap card has no confirmation keyboard: {card:?}"
         );
+        if chat_id < 0 {
+            assert!(card_text.contains("✅"), "{card_text}");
+            assert!(card_text.contains("осматриваю сцену"), "{card_text}");
+        } else {
+            assert!(card_text.contains("против 11"), "{card_text}");
+            assert!(card_text.contains("Вытягиваю у очевидцев"), "{card_text}");
+        }
+        assert!(!card.to_string().contains("ЛИЧНАЯ"));
+        let window_after = api
+            .ctx
+            .coordinator
+            .storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            window_after.slots.get(&UserId(10)),
+            Some(PlayerSlotState::ActionRecorded {
+                confirmed: true,
+                ready: true,
+                ..
+            })
+        ));
         api.click(choice, 10, None).await;
         let repeat = api.requests();
         assert!(
@@ -276,41 +296,6 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
                 .iter()
                 .all(|request| request.get("sent_id").is_none())
         );
-        if chat_id < 0 {
-            api.ctx
-                .coordinator
-                .join_with_pregen(
-                    &campaign.id,
-                    UserId(11),
-                    dnd_rules::pregens::PregenArchetype::Fighter,
-                )
-                .await
-                .unwrap();
-            let safe = find_button(card, "🛡 Безопасно");
-            let query = api.query(10, safe, None, card["sent_id"].as_i64().unwrap());
-            crate::bot::handle_callback(api.bot.clone(), query, api.ctx.clone())
-                .await
-                .unwrap();
-            let result = api.requests();
-            assert!(result.iter().any(|request| {
-                request["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("Выбран безопасный вариант"))
-            }));
-            assert!(!format!("{result:?}").contains("ЛИЧНЫЙ ОБХОД"));
-            let window = api
-                .ctx
-                .coordinator
-                .storage
-                .get_open_window(&campaign.id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(
-                window.slots.get(&UserId(10)),
-                Some(PlayerSlotState::ActionRecorded { ready: true, .. })
-            ));
-        }
     }
 }
 
@@ -333,7 +318,7 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
         .iter()
         .map(label)
         .collect::<Vec<_>>();
-    assert_eq!(social, ["Расспросить", "Предложить помощь"]);
+    assert_eq!(social, ["Разговорить зал", "Поймать на лжи"]);
     let teloxide::types::InlineKeyboardButtonKind::CallbackData(ask) =
         &actions.inline_keyboard[0][0].kind
     else {
@@ -376,7 +361,7 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
         .into_iter()
         .find(|msg| !msg["reply_markup"].is_null())
         .unwrap();
-    let cover = find_button(&combat, "Искать укрытие");
+    let cover = find_button(&combat, "Занять позицию");
     let clue = find_button(&combat, "Проверить улику");
     assert!(clue.len() <= 64);
     summary.entries[0].resolved = true;
@@ -422,8 +407,8 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
 }
 
 #[tokio::test]
-async fn long_stakes_and_missing_dc_in_group_use_ephemeral_without_dc_zero() {
-    let mut api =
+async fn telegraphed_boss_attack_surfaces_urgent_dodge_button() {
+    let api =
         TestBot::new(json!({"id":-100,"type":"supergroup","title":"Test","is_forum":true})).await;
     let (campaign, mut window) = api
         .ctx
@@ -437,65 +422,73 @@ async fn long_stakes_and_missing_dc_in_group_use_ephemeral_without_dc_zero() {
         )
         .await
         .unwrap();
-    let long_cost = "Очень длинное последствие провала. ".repeat(12);
-    window.slots.insert(
-        UserId(10),
-        PlayerSlotState::ActionRecorded {
-            text: "Осмотреться".into(),
-            source_message_id: 0,
-            stakes: Some(Box::new(dnd_domain::window::StakesProposal {
-                understood_intent: "Тест".into(),
-                check_label: Some("Внимание".into()),
-                formula: None,
-                difficulty_label: None,
-                dc: None,
-                failure_cost: long_cost.clone(),
-                safe_fallback: "Отойти".into(),
-                message_id: None,
-                leverage_label: None,
-                leverage_hook_id: None,
-                is_save: false,
-                formula_breakdown: None,
-                chosen_branch: dnd_domain::window::StakesChoice::default(),
-            })),
-            stakes_message_id: None,
-            confirmed: false,
-            ready: false,
-            action_rev: 1,
-            locked_roll: None,
-        },
-    );
-    api.ctx
+    window.scene_id = "finale".into();
+    let window = api
+        .ctx
         .coordinator
         .storage
         .upsert_window(&window)
         .await
         .unwrap();
-    let token = short_token();
+    let mut proj = api
+        .ctx
+        .coordinator
+        .storage
+        .get_campaign_projection(&campaign.id)
+        .await
+        .unwrap()
+        .unwrap();
+    proj.current_scene_id = "finale".into();
+    proj.active_enemies = vec![dnd_domain::scenario::CombatEnemy {
+        id: "keeper".into(),
+        name: "Хранитель алтаря".into(),
+        hp_current: 15,
+        hp_max: 32,
+        ac: 14,
+        to_hit: 5,
+        damage_formula: "1d8+2".into(),
+        damage_type: "necrotic".into(),
+        is_boss: true,
+        phase: 2,
+        max_phases: 2,
+        telegraphed_attack: Some(dnd_domain::scenario::TelegraphedAttack {
+            name: "Яростный натиск".into(),
+            damage_formula: "2d6".into(),
+            save_ability: Ability::Dex,
+            save_dc: 13,
+            description: "Удар по площади.".into(),
+        }),
+        defeated: false,
+    }];
     api.ctx
         .coordinator
         .storage
-        .put_ui_callback(&UiCallback {
-            token: token.clone(),
-            campaign_id: campaign.id,
-            user_id: UserId(10),
-            action_kind: "scene_stakes".into(),
-            payload: json!({"window_id": window.id.0, "action_rev": 1}),
-            expires_at_ms: callback_expiry_for_window(&window, now_ms()),
-        })
+        .upsert_campaign_projection(&campaign.id, &proj, now_ms())
         .await
         .unwrap();
-    api.click(&format!("{STAKES_PREFIX}{token}:0"), 10, None)
-        .await;
-    let reqs = api.requests();
-    let eph = reqs
+    let party = api
+        .ctx
+        .coordinator
+        .storage
+        .list_characters(&campaign.id)
+        .await
+        .unwrap();
+    let kb = publish_keyboard(&api.ctx, &window, &party, None)
+        .await
+        .unwrap();
+    let first_row: Vec<String> = kb.inline_keyboard[0]
         .iter()
-        .find(|r| r.get("ephemeral_message_parameters").is_some())
-        .expect("expected ephemeral stakes message");
-    let text = eph["text"].as_str().unwrap();
-    assert!(text.contains(long_cost.trim()), "{text}");
-    assert!(!text.contains("DC 0"), "{text}");
-    assert!(!text.contains("DC "), "{text}");
+        .map(|b| b.text.clone())
+        .collect();
+    assert_eq!(first_row, ["Уклониться от удара"]);
+    let second_row: Vec<String> = kb.inline_keyboard[1]
+        .iter()
+        .map(|b| b.text.clone())
+        .collect();
+    assert!(
+        second_row.iter().any(|t| t.contains("Ударить (Хранитель)")),
+        "{second_row:?}"
+    );
 }
 
 #[tokio::test]
