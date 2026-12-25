@@ -349,12 +349,20 @@ pub(crate) fn pack_html_blocks(blocks: &[String], max_utf16: usize) -> Vec<Strin
                 current.push('\n');
                 current_u16 += 1;
             }
-            current.push_str(block);
-            current_u16 += block_u16;
+            let piece = if current.is_empty() {
+                block.trim_start_matches('\n')
+            } else {
+                block.as_str()
+            };
+            current.push_str(piece);
+            current_u16 += utf16_len(piece);
             continue;
         }
         // Oversized single block: pack line-by-line (each formatted line has balanced tags).
         for line in block.split('\n') {
+            if current.is_empty() && line.is_empty() {
+                continue;
+            }
             let line_u16 = utf16_len(line);
             let extra = usize::from(!current.is_empty());
             if !current.is_empty() && current_u16 + extra + line_u16 > max {
@@ -747,7 +755,7 @@ pub(crate) fn find_marker_close(chars: &[char], from: usize, len: usize) -> Opti
     }
     let last_start = chars.len() - len;
     (from..=last_start).find(|&j| {
-        if len == 1 {
+        let syntactic = if len == 1 {
             chars[j] == '*'
                 && j > 0
                 && chars[j - 1] != ' '
@@ -755,7 +763,16 @@ pub(crate) fn find_marker_close(chars: &[char], from: usize, len: usize) -> Opti
                 && chars.get(j + 1) != Some(&'*')
         } else {
             chars[j..j + len].iter().all(|&c| c == '*')
+        };
+        if !syntactic {
+            return false;
         }
+        let inner = &chars[from..j];
+        let has_content = inner.iter().any(|c| !c.is_whitespace());
+        let edges_ok = !inner.first().is_some_and(|c| c.is_whitespace())
+            && !inner.last().is_some_and(|c| c.is_whitespace());
+        let single_line = len == 1 || !inner.contains(&'\n');
+        has_content && edges_ok && single_line
     })
 }
 
@@ -876,6 +893,39 @@ pub(crate) fn finale_heading_html(outcome: Option<&str>) -> &'static str {
     }
 }
 
+/// Collapse runs of three or more consecutive newlines into a single paragraph
+/// break and trim leading/trailing newlines, so chunks never carry stray blank
+/// runs left behind by removed `---` or `***` separators.
+fn collapse_blank_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut nl_run = 0usize;
+    for ch in input.chars() {
+        if ch == '\n' {
+            nl_run += 1;
+            continue;
+        }
+        if nl_run > 0 {
+            if nl_run >= 3 {
+                out.push_str("\n\n");
+            } else {
+                for _ in 0..nl_run {
+                    out.push('\n');
+                }
+            }
+            nl_run = 0;
+        }
+        out.push(ch);
+    }
+    if nl_run >= 3 {
+        out.push_str("\n\n");
+    } else {
+        for _ in 0..nl_run {
+            out.push('\n');
+        }
+    }
+    out.trim_matches('\n').to_owned()
+}
+
 /// Build HTML-safe, UTF-16-bounded message chunks for a resolved turn.
 pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool) -> Vec<String> {
     let heading = if res.is_campaign_finished {
@@ -883,78 +933,106 @@ pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool)
     } else {
         "<b>Итог хода</b>"
     };
-    let mut blocks = Vec::new();
     let narration_chunks = render_dm_html_chunks(
         without_turn_invitation(&res.narration),
         TELEGRAM_MAX_UTF16 - 128,
     );
+
+    let mut blocks: Vec<String> = Vec::new();
     if narration_chunks.is_empty() {
         blocks.push(heading.to_owned());
     } else {
-        for (idx, chunk) in narration_chunks.into_iter().enumerate() {
-            if idx == 0 {
-                blocks.push(format!("{heading}\n{chunk}"));
-            } else {
-                blocks.push(chunk);
+        let mut narration = String::new();
+        for chunk in &narration_chunks {
+            if !narration.is_empty() {
+                narration.push('\n');
             }
+            narration.push_str(&collapse_blank_lines(chunk));
         }
+        blocks.push(format!("{heading}\n\n{narration}"));
     }
 
     if let Some(intro) = res.next_scene_intro.as_deref() {
-        for chunk in render_dm_html_chunks(intro, TELEGRAM_MAX_UTF16 - 64) {
-            blocks.push(format!("\n{chunk}"));
+        let intro_chunks = render_dm_html_chunks(intro, TELEGRAM_MAX_UTF16 - 64);
+        if !intro_chunks.is_empty() {
+            blocks.push(
+                intro_chunks
+                    .iter()
+                    .map(|chunk| collapse_blank_lines(chunk))
+                    .collect::<Vec<String>>()
+                    .join("\n"),
+            );
         }
     }
     if !res.roll_summaries.is_empty() {
-        let mut rolls = String::from("\n<b>Броски</b>");
+        let mut rolls = String::from("<b>Броски</b>");
         for line in &res.roll_summaries {
             let _ = write!(rolls, "\n- <code>{}</code>", escape_html(line));
         }
         blocks.push(rolls);
     }
     if !res.state_changes.is_empty() {
-        let mut changes = String::from("\n<b>Состояние отряда</b>");
+        let mut changes = String::from("<b>Состояние отряда</b>");
         for change in &res.state_changes {
             let _ = write!(changes, "\n- {}", escape_html(change));
         }
         blocks.push(changes);
     }
-    let mut footer = String::new();
+
+    let mut footer_lines: Vec<String> = Vec::new();
     if let Some(summary) = &res.summary {
-        let _ = writeln!(
-            footer,
-            "\nСводка эпизода #{} (/summary)",
+        footer_lines.push(format!(
+            "Сводка эпизода #{} (/summary)",
             summary.episode_number
-        );
+        ));
     }
     if res.is_campaign_finished {
-        footer.push_str(
-            "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
+        footer_lines.push(
+            "История партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot."
+                .to_owned(),
         );
         if should_show_tone_discovery(res.campaign_tone, res.finish_outcome.as_deref()) {
-            footer.push_str(
-                "\nХотите жестче? В /new_oneshot доступны режимы «Мрачный» и «Без пощады».",
+            footer_lines.push(
+                "Хотите жестче? В /new_oneshot доступны режимы «Мрачный» и «Без пощады»."
+                    .to_owned(),
             );
         }
     } else if let Some(next) = &res.next_window {
-        let _ = writeln!(
-            footer,
+        footer_lines.push(format!(
             "Следующий ход ({}): до {}",
             kind_label(next.kind),
             fmt_msk(next.deadline_ms)
-        );
+        ));
         if next.kind == WindowKind::Action {
-            if is_private {
-                footer.push_str("\n<b>Что делаете?</b> (просто напишите действие)");
+            let hint = if is_private {
+                "<b>Что делаете?</b> (просто напишите действие)"
             } else {
-                footer.push_str("\n<b>Что делаете?</b> (ответьте реплаем на это сообщение)");
-            }
+                "<b>Что делаете?</b> (ответьте реплаем на это сообщение)"
+            };
+            footer_lines.push(hint.to_owned());
         }
     }
-    if !footer.is_empty() {
-        blocks.push(footer);
+    if !footer_lines.is_empty() {
+        blocks.push(footer_lines.join("\n"));
     }
-    pack_html_blocks(&blocks, TELEGRAM_MAX_UTF16)
+
+    let blocks: Vec<String> = blocks
+        .into_iter()
+        .map(|block| collapse_blank_lines(&block))
+        .collect();
+
+    let packed: Vec<String> = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, block)| {
+            if idx == 0 {
+                block
+            } else {
+                format!("\n{block}")
+            }
+        })
+        .collect();
+    pack_html_blocks(&packed, TELEGRAM_MAX_UTF16)
 }
 
 #[cfg(test)]
