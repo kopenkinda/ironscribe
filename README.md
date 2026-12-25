@@ -8,13 +8,13 @@ Ironscribe is an open-source Telegram bot for asynchronous D&D 5e games. An AI D
 
 Tabletop bots in real Telegram groups usually break in two ways. Either the bot jumps into casual chatter and floods the group, or the LLM invents fake dice results and stalls the whole party waiting on one quiet player.
 
-Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely without triggering the bot. In groups, you commit an action by replying to the current scene; in direct messages, you can write actions directly. The bot shows the check, modifier breakdown, DC, failure stakes, and optional safe fallback before you click roll, locks a local CSPRNG roll from Rust, and closes the turn on schedule or once every active player is ready.
+Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely without triggering the bot. In groups, you commit an action by replying to the current scene; in direct messages, you can write actions directly. The bot shows the check, modifier breakdown, DC, failure stakes, and optional safe fallback before you click roll on freeform replies, while preset scene buttons run instant 1-tap checks (including an urgent boss-telegraph dodge). Both paths use a local CSPRNG roll from Rust, and the turn closes on schedule or once every active player is ready.
 
 ## What it does
 
 - Deterministic dice parser and CSPRNG roller (`1d20 [15] + 3 = 18`) with anti-DoS caps on dice count, sides, and expression length.
-- Stakes-before-roll protocol with four outcomes (critical success, full success, success with a cost, failure), engine-computed modifiers from hero stats and conditions, edit-in-place stakes cards, and a `Safe` button when a no-roll path exists.
-- Combat against a 10-monster CC-BY-4.0 SRD bestiary (`goblin`, `skeleton`, `wolf`, `bandit`, `orc`, `cultist`, `bugbear`, `ogre`, `cult_fanatic`, `wight`) with deterministic enemy attacks against hero AC and two-phase bosses with telegraphed save attacks.
+- Stakes-before-roll protocol with four outcomes (critical success, full success, success with a cost, failure) on freeform replies, engine-computed modifiers from hero stats and conditions, edit-in-place stakes cards, and a `Safe` button when a no-roll path exists; preset scene buttons run instant 1-tap Rust CSPRNG checks with a compact roll card, including an urgent boss-telegraph dodge.
+- Combat against a 10-monster CC-BY-4.0 SRD bestiary (`goblin`, `skeleton`, `wolf`, `bandit`, `orc`, `cultist`, `bugbear`, `ogre`, `cult_fanatic`, `wight`) with deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, a 1 HP survival floor for full-HP heroes outside Brutal tone (a single hit cannot drop them straight to `0 HP`), and counter-attack staggers on hero critical hits and boss phase-2 transitions.
 - Class signature abilities and spell slots (`●●○`) in `/hero` for Fighter, Rogue, Cleric, and Wizard, party Aid and Revive for unconscious (`0 HP`) allies, Inspiration on a natural 20 (spendable for Advantage, `2d20kh1`), and complications on a natural 1.
 - Async turn windows (2h, 12h, or 24h) with early close, 1-hour deadline reminders, `/extend` for owners, safe `/pause` and `/resume` catch-ups, AFK auto-pause, group voting where silence never counts as a vote, and `/rest` (short rest vs long rest advancing the threat clock, blocked during combat).
 - Two-stage procedural adventure generator (`/new_oneshot [theme | starter]`) with three lengths (Oneshot 1 act, Evening 2 acts up to level 2, Saga 3 acts up to level 3 with perk cards), scenario memory, Chekhov's gun story hooks, themed pregen heroes, scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and a bundled 5-scene starter adventure.
@@ -24,7 +24,7 @@ Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely 
 - Optional disabled-by-default Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption with SSRF protection).
 - Dual storage backends for SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN), plus dual-stack observability (`/metrics` OpenMetrics with the privacy-safe `ironscribe_play_*` play funnel, Grafana panels for `p90` latency, `/healthz`, fail-closed `/admin/stats`, OTLP traces for Tempo, JSON logs for Loki, GlitchTip/Sentry, and Grafana dashboards in `deploy/grafana/`).
 
-## Non-goals in v0.16.0
+## Non-goals in v0.17.0
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.
