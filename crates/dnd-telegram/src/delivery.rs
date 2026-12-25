@@ -120,6 +120,7 @@ async fn send_short_start(
         &sent,
         &post,
         combined_keyboard,
+        &campaign.name,
         &player_intro,
         window,
     )

@@ -1,10 +1,11 @@
 use std::{env, error::Error, fs, io, sync::Arc};
 
 use dnd_ai::openai::{OpenAiCompatibleProvider, OpenAiConfig};
+use dnd_ai::provider::{ImageGenRequest, ImageGenerator as _, build_public_cover_prompt};
 use dnd_domain::{
     event::GameEvent,
     model::{CampaignId, CampaignMode, CampaignTone, UserId},
-    scenario::{SceneId, starter_oneshot_ashen_dawn},
+    scenario::{SceneId, SceneKind, starter_oneshot_ashen_dawn},
     window::{ActionWindow, PlayerSlotState, WindowKind, WindowPreset},
 };
 use dnd_engine::{
@@ -62,14 +63,15 @@ async fn run() -> Result<()> {
     if !(2..=archetypes.len()).contains(&options.players) {
         return Err("нужны 2 или 3 игрока".into());
     }
-    let llm = OpenAiCompatibleProvider::new(OpenAiConfig {
+    let llm = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig {
         base_url: env::var("LLM_BASE_URL")?,
         api_key: env::var("LLM_API_KEY")?.into(),
         allow_private_urls: setting("LLM_ALLOW_PRIVATE_URLS")
             .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         timeout_secs: 60,
         proxy_url: setting("HTTP_PROXY"),
-    })?;
+    })?);
+    let image_model = setting("LLM_MODEL_IMAGE");
     let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await?);
     storage.migrate().await?;
     let model = setting("LLM_MODEL_DM")
@@ -78,7 +80,7 @@ async fn run() -> Result<()> {
     let dm_effort = setting("LLM_REASONING_EFFORT");
     let engine = TurnCoordinator::new(
         storage,
-        Arc::new(llm),
+        llm.clone(),
         model.clone(),
         starter_oneshot_ashen_dawn(),
     )
@@ -120,17 +122,43 @@ async fn run() -> Result<()> {
             &json!({"kind": "hero", "name": hero.name, "hp": hero.hp_current, "max": hero.hp_max}),
         );
     }
-    drive(&engine, id, &options, now).await
+    drive(
+        &engine,
+        id,
+        &campaign.name,
+        llm.as_ref(),
+        image_model.as_deref(),
+        &options,
+        now,
+    )
+    .await
 }
 
+const MAX_PLAYTEST_COVERS: usize = 4;
+
+fn redact_playtest_error(text: &str) -> String {
+    ["LLM_API_KEY", "LLM_BASE_URL", "HTTP_PROXY"]
+        .into_iter()
+        .filter_map(setting)
+        .fold(text.to_owned(), |acc, value| {
+            acc.replace(&value, "[скрыто]")
+        })
+}
+
+#[allow(clippy::too_many_lines)]
 async fn drive(
     engine: &TurnCoordinator,
     id: &CampaignId,
+    campaign_name: &str,
+    image_gen: &OpenAiCompatibleProvider,
+    image_model: Option<&str>,
     options: &Options,
     mut now: u64,
 ) -> Result<()> {
     let storage = &engine.storage;
-    let mut last_scene = None;
+    let mut last_scene: Option<(u8, String)> = None;
+    let mut last_act: Option<u8> = None;
+    let mut covers_generated = 0usize;
     let mut sequence = 0;
     let mut message = 0;
     let limit = options.campaign.default_max_windows();
@@ -142,15 +170,57 @@ async fn drive(
         let scenario = engine.scenario_for_campaign(id).await?;
         let scene_key = (scenario.current_act, window.scene_id.clone());
         let scene_changed = last_scene.as_ref() != Some(&scene_key);
-        let intro = scenario
-            .scenes
-            .get(&SceneId(window.scene_id.clone()))
+        let act_changed = last_act.is_some_and(|prev| prev != scenario.current_act);
+        let node = scenario.scenes.get(&SceneId(window.scene_id.clone()));
+        let intro = node
             .filter(|_| scene_changed)
-            .map_or("", |node| node.player_intro.as_str());
+            .map_or("", |n| n.player_intro.as_str());
         emit(
             &json!({"kind": "window", "step": step, "scene": window.scene_id,
                     "act": scenario.current_act, "intro": intro, "window": window.kind}),
         );
+        if let Some(model) = image_model
+            && scene_changed
+            && !intro.trim().is_empty()
+            && covers_generated < MAX_PLAYTEST_COVERS
+        {
+            let is_milestone =
+                step == 1 || act_changed || node.is_some_and(|n| n.kind == SceneKind::BossFinale);
+            if is_milestone || covers_generated < MAX_PLAYTEST_COVERS - 1 {
+                let prompt = build_public_cover_prompt(campaign_name, intro, is_milestone);
+                match image_gen
+                    .generate_image(ImageGenRequest {
+                        model: model.to_owned(),
+                        prompt,
+                    })
+                    .await
+                {
+                    Ok(img) => {
+                        let ext = if img.mime_type == "image/jpeg" {
+                            "jpg"
+                        } else {
+                            "png"
+                        };
+                        let rel_path = format!("assets/cover-{step}.{ext}");
+                        fs::create_dir_all("assets")?;
+                        fs::write(&rel_path, &img.bytes)?;
+                        covers_generated += 1;
+                        emit(&json!({
+                            "kind": "image",
+                            "path": rel_path,
+                            "text": format!("Иллюстрация сцены {step}")
+                        }));
+                    }
+                    Err(err) => {
+                        let detail = redact_playtest_error(&err.to_string());
+                        emit(&json!({
+                            "kind": "stage",
+                            "text": format!("Иллюстрация пропущена: {detail}")
+                        }));
+                    }
+                }
+            }
+        }
         if scene_changed && scenario.id == "ashen-dawn" && window.scene_id == "tavern" {
             fs::create_dir_all("assets")?;
             fs::write(
@@ -160,6 +230,7 @@ async fn drive(
             emit(&json!({"kind": "image", "path": "assets/tavern.png", "text": "План таверны"}));
         }
         last_scene = Some(scene_key);
+        last_act = Some(scenario.current_act);
         now = now.max(window.opens_at_ms) + 1;
         if step == 1 {
             let question = "Что здесь угрожает нам прямо сейчас?";

@@ -169,7 +169,7 @@ impl RenderedShortPost {
     pub(crate) fn scene_caption(&self) -> Option<&str> {
         matches!(
             self.kind,
-            ShortPostKind::LocationEntry | ShortPostKind::Vote
+            ShortPostKind::LocationEntry | ShortPostKind::Vote | ShortPostKind::Reward
         )
         .then(|| self.photo_caption())
         .flatten()
@@ -182,6 +182,7 @@ impl RenderedShortPost {
                 | ShortPostKind::Vote
                 | ShortPostKind::Twist
                 | ShortPostKind::UrgentCombat
+                | ShortPostKind::Reward
         )
         .then(|| self.photo_caption())
         .flatten()

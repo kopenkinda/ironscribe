@@ -21,6 +21,16 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/images/generations"):
+            self.server.images_generated = getattr(self.server, "images_generated", 0) + 1
+            tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            body = json.dumps({"data": [{"b64_json": tiny_png_b64}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         tools = {item["function"]["name"] for item in request.get("tools", [])}
         last = request["messages"][-1]
         message = {"role": "assistant", "content": "Герои идут дальше. <script>test</script>"}
@@ -75,7 +85,8 @@ class PlaytestCli(unittest.TestCase):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             settings = {"LLM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1", "LLM_API_KEY": "fixture",
-                        "LLM_MODEL_DM": "fixture-model", "LLM_ALLOW_PRIVATE_URLS": "true"}
+                        "LLM_MODEL_DM": "fixture-model", "LLM_MODEL_IMAGE": "fixture-image",
+                        "LLM_ALLOW_PRIVATE_URLS": "true"}
             args = ["--campaign", "oneshot,evening,saga", "--players", "3",
                     "--resolve", "deadline", "--window", "15m", "--timeout", "45"]
             try:
@@ -102,6 +113,11 @@ class PlaytestCli(unittest.TestCase):
                     self.assertIn("&lt;script&gt;", markdown)
                     self.assertNotIn("<script>", markdown)
                     self.assertTrue((folder / "assets/tavern.png").read_bytes().startswith(b"\x89PNG"))
+                    covers = sorted((folder / "assets").glob("cover-*.png"))
+                    self.assertGreaterEqual(len(covers), 1)
+                    self.assertLessEqual(len(covers), 4)
+                    for cover in covers:
+                        self.assertTrue(cover.read_bytes().startswith(b"\x89PNG"))
                 run_mode = namespace["run_mode"]
 
                 def reject_first(driver, folder, args, mode, credentials):

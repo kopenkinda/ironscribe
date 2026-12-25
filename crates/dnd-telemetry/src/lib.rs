@@ -400,6 +400,7 @@ pub enum PostBudgetOutcomeLabel {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
 pub enum PhotoSourceLabel {
     Catalog,
+    LiveAi,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -409,6 +410,7 @@ pub enum PhotoOutcomeLabel {
     ApiError,
     NetworkError,
     Timeout,
+    GenerationError,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -2264,6 +2266,16 @@ mod tests {
             GameModeLabel::D20,
             PhotoSourceLabel::Catalog,
             PhotoOutcomeLabel::ApiError,
+        );
+        m.record_photo_outcome(
+            GameModeLabel::D20,
+            PhotoSourceLabel::LiveAi,
+            PhotoOutcomeLabel::Applied,
+        );
+        m.record_photo_outcome(
+            GameModeLabel::D20,
+            PhotoSourceLabel::LiveAi,
+            PhotoOutcomeLabel::GenerationError,
         );
 
         let openmetrics = m.encode_openmetrics();
