@@ -1364,6 +1364,8 @@ async fn ritual_clock_advances_once_per_turn_and_persists_across_turns() {
         .unwrap()
         .unwrap();
     finale_window.scene_id = "finale".to_string();
+    finale_window.kind = WindowKind::Action;
+    finale_window.vote = None;
     coordinator
         .storage
         .upsert_window(&finale_window)
@@ -3688,4 +3690,191 @@ fn telemetry_helpers_separate_early_and_overdue_closes_and_count_spent_items() {
         ),
     ];
     assert_eq!(items_spent_count_for(&events), 2);
+}
+
+#[tokio::test]
+async fn non_combat_scene_bans_empty_turn_and_advances_on_second_window() {
+    let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+    storage.migrate().await.unwrap();
+    let scenario = starter_oneshot_ashen_dawn();
+    let max_clock = scenario.front.max;
+    let llm = Arc::new(MockLlmProvider::new(vec![
+        // Turn 1 router + DM (no tool calls -> would leave state_changes empty)
+        resp_tools(vec![tool_call(
+            "s1",
+            "propose_stakes",
+            json!({
+                "understood_intent": "Осматриваю зал",
+                "ability": "wis",
+                "dc": 12,
+                "failure_cost": "Потеря времени",
+                "safe_fallback": ""
+            }),
+        )]),
+        resp_text("Тишина в таверне."),
+        // Turn 2 router + DM (still no advance_scene -> streak >= 1 forces transition)
+        resp_tools(vec![tool_call(
+            "s2",
+            "propose_stakes",
+            json!({
+                "understood_intent": "Снова расспрашиваю",
+                "ability": "cha",
+                "dc": 12,
+                "failure_cost": "Лишние подозрения",
+                "safe_fallback": ""
+            }),
+        )]),
+        resp_text("Гости переглядываются."),
+    ]));
+    let coordinator = TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario);
+    let (campaign, _) = coordinator
+        .start_oneshot(-9501, None, UserId(1), WindowPreset::Standard12h, 1_000)
+        .await
+        .unwrap();
+
+    coordinator
+        .submit_action(&campaign.id, UserId(1), "осматриваю зал".into(), 10, 2_000)
+        .await
+        .unwrap();
+    let res1 = coordinator
+        .confirm_and_roll_now(&campaign.id, UserId(1), 3_000)
+        .await
+        .unwrap()
+        .2
+        .unwrap();
+    assert!(
+        !res1.state_changes.is_empty(),
+        "rolled turn must never return empty state_changes"
+    );
+    let proj1 = storage
+        .get_campaign_projection(&campaign.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proj1.scene_window_streak, 1);
+
+    coordinator
+        .submit_action(
+            &campaign.id,
+            UserId(1),
+            "снова расспрашиваю".into(),
+            11,
+            4_000,
+        )
+        .await
+        .unwrap();
+    let res2 = coordinator
+        .confirm_and_roll_now(&campaign.id, UserId(1), 5_000)
+        .await
+        .unwrap()
+        .2
+        .unwrap();
+    assert_eq!(
+        res2.next_window.as_ref().map(|w| w.scene_id.as_str()),
+        Some("west-arch"),
+        "second stalled window in tavern must advance along non-vote edge"
+    );
+    let proj2 = storage
+        .get_campaign_projection(&campaign.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proj2.scene_window_streak, 0);
+    assert!(
+        proj2.front_clock_current < max_clock,
+        "anti-stall must never tick front clock to max"
+    );
+}
+
+#[tokio::test]
+async fn crit_and_boss_phase_two_stagger_enemy_counterattack() {
+    let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+    storage.migrate().await.unwrap();
+    let scenario = starter_oneshot_ashen_dawn();
+    let boss = dnd_domain::scenario::CombatEnemy {
+        id: "keeper".into(),
+        name: "Хранитель алтаря".into(),
+        hp_current: 30,
+        hp_max: 30,
+        ac: 14,
+        to_hit: 20,
+        damage_formula: "12".into(),
+        damage_type: "necrotic".into(),
+        is_boss: true,
+        phase: 1,
+        max_phases: 2,
+        telegraphed_attack: None,
+        defeated: false,
+    };
+    let llm = Arc::new(MockLlmProvider::new(vec![
+        // Router proposes DC 10 strike
+        resp_tools(vec![tool_call(
+            "s1",
+            "propose_stakes",
+            json!({
+                "understood_intent": "Бью хранителя",
+                "ability": "str",
+                "dc": 10,
+                "failure_cost": "Ответный удар",
+                "safe_fallback": ""
+            }),
+        )]),
+        // DM damages boss into Phase 2 AND attempts enemy_attack in same window
+        resp_tools(vec![
+            tool_call(
+                "d1",
+                "damage_enemy",
+                json!({ "enemy_id": "keeper", "damage": 16 }),
+            ),
+            tool_call(
+                "a1",
+                "enemy_attack",
+                json!({ "enemy_id": "keeper", "target_user_id": 1 }),
+            ),
+        ]),
+        resp_text("Удар раскалывает маску хранителя."),
+    ]));
+    let coordinator = TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario);
+    let (campaign, mut window) = coordinator
+        .start_oneshot(-9502, None, UserId(1), WindowPreset::Standard12h, 1_000)
+        .await
+        .unwrap();
+    window.scene_id = "finale".to_owned();
+    storage.upsert_window(&window).await.unwrap();
+    let mut proj = storage
+        .get_campaign_projection(&campaign.id)
+        .await
+        .unwrap()
+        .unwrap();
+    proj.current_scene_id = "finale".to_owned();
+    proj.active_enemies = vec![boss];
+    storage
+        .upsert_campaign_projection(&campaign.id, &proj, 1_100)
+        .await
+        .unwrap();
+
+    let hero_before = storage.list_characters(&campaign.id).await.unwrap()[0].hp_current;
+    coordinator
+        .submit_action(&campaign.id, UserId(1), "бью хранителя".into(), 10, 2_000)
+        .await
+        .unwrap();
+    let res = coordinator
+        .confirm_and_roll_now(&campaign.id, UserId(1), 3_000)
+        .await
+        .unwrap()
+        .2
+        .unwrap();
+    let hero_after = storage.list_characters(&campaign.id).await.unwrap()[0].hp_current;
+    assert_eq!(
+        hero_after, hero_before,
+        "boss entering phase 2 must not counter-attack in the same window: {:?}",
+        res.state_changes
+    );
+    assert!(
+        res.state_changes
+            .iter()
+            .any(|line| line.contains("оглушен натиском")),
+        "expected stagger note in state_changes: {:?}",
+        res.state_changes
+    );
 }

@@ -3314,81 +3314,87 @@ impl TurnCoordinator {
             .load_or_init_projection(campaign_id, &scenario, &window.scene_id)
             .await?;
         let mut delivered_secrets: Vec<crate::v012::SecretStub> = Vec::new();
-        let (narration, next_scene, mut entries, finale_finished, mut pending_events, dirty_sheets) =
-            if window.kind == WindowKind::Vote {
-                let (narration, next_scene, entries) =
-                    Self::resolve_route_vote(&scenario, &campaign, &window);
-                if let Some(winner) = &next_scene
-                    && let Some(vote) = window.vote.as_mut()
-                {
-                    vote.resolved_winner = Some(winner.clone());
-                } else {
-                    used_vote_extension = true;
-                }
-                (
-                    narration,
-                    next_scene,
-                    entries,
-                    false,
-                    Vec::new(),
-                    Vec::new(),
-                )
+        let (
+            narration,
+            mut next_scene,
+            mut entries,
+            finale_finished,
+            mut pending_events,
+            dirty_sheets,
+        ) = if window.kind == WindowKind::Vote {
+            let (narration, next_scene, entries) =
+                Self::resolve_route_vote(&scenario, &campaign, &window);
+            if let Some(winner) = &next_scene
+                && let Some(vote) = window.vote.as_mut()
+            {
+                vote.resolved_winner = Some(winner.clone());
             } else {
-                match self
-                    .dm_resolution_loop(
-                        &scenario,
-                        &campaign,
-                        &window,
-                        &roll_summaries,
-                        prev_summary.as_ref(),
-                        &mut state_changes,
-                        &mut projection,
-                        &mut delivered_secrets,
-                        now_ms,
-                    )
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let attempts = window.resolve_attempts;
-                        let is_billing = err.is_billing_exhausted();
-                        if !is_billing
-                            && (pause_if_empty_action || window.can_close_early())
-                            && attempts >= MAX_RESOLVE_ATTEMPTS
-                        {
-                            tracing::error!(
-                                campaign_id = %campaign_id.0,
-                                window_id = %window.id.0,
-                                attempts,
-                                error = %err,
-                                "poisoned window hit max resolve attempts; applying deterministic Rust fallback"
-                            );
-                            let fallback_narration = if roll_summaries.is_empty() {
-                                "Мастер временно не отвечает, поэтому итог хода зафиксирован автоматически. \
+                used_vote_extension = true;
+            }
+            (
+                narration,
+                next_scene,
+                entries,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            match self
+                .dm_resolution_loop(
+                    &scenario,
+                    &campaign,
+                    &window,
+                    &roll_summaries,
+                    prev_summary.as_ref(),
+                    &mut state_changes,
+                    &mut projection,
+                    &mut delivered_secrets,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let attempts = window.resolve_attempts;
+                    let is_billing = err.is_billing_exhausted();
+                    if !is_billing
+                        && (pause_if_empty_action || window.can_close_early())
+                        && attempts >= MAX_RESOLVE_ATTEMPTS
+                    {
+                        tracing::error!(
+                            campaign_id = %campaign_id.0,
+                            window_id = %window.id.0,
+                            attempts,
+                            error = %err,
+                            "poisoned window hit max resolve attempts; applying deterministic Rust fallback"
+                        );
+                        let fallback_narration = if roll_summaries.is_empty() {
+                            "Мастер временно не отвечает, поэтому итог хода зафиксирован автоматически. \
                              Обстановка остается напряженной, а партия сохраняет позиции."
                                 .to_owned()
-                            } else {
-                                format!(
-                                    "Мастер временно не отвечает, поэтому итог хода зафиксирован по результатам бросков:\n• {}",
-                                    roll_summaries.join("\n• ")
-                                )
-                            };
-                            (
-                                fallback_narration,
-                                None,
-                                Vec::new(),
-                                false,
-                                Vec::new(),
-                                Vec::new(),
-                            )
                         } else {
-                            self.reopen_window_with_backoff(window, now_ms, is_billing)
-                                .await;
-                            return Err(err);
-                        }
+                            format!(
+                                "Мастер временно не отвечает, поэтому итог хода зафиксирован по результатам бросков:\n• {}",
+                                roll_summaries.join("\n• ")
+                            )
+                        };
+                        (
+                            fallback_narration,
+                            None,
+                            Vec::new(),
+                            false,
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    } else {
+                        self.reopen_window_with_backoff(window, now_ms, is_billing)
+                            .await;
+                        return Err(err);
                     }
                 }
-            };
+            }
+        };
 
         // SafeFallback balance: if >=50% of acting players chose the cautious no-roll route
         // and the threat clock did not advance yet this turn, advance it by +1 for lost time.
@@ -3493,6 +3499,159 @@ impl TurnCoordinator {
             }
         }
 
+        // Anti-stall and no-empty-turn guards on Action windows (#Slice 1B).
+        if window.kind == WindowKind::Action && has_recorded_action && !finale_finished {
+            let current_scene = scenario.scenes.get(&SceneId(window.scene_id.clone()));
+            let has_living_enemies = projection
+                .active_enemies
+                .iter()
+                .any(dnd_domain::scenario::CombatEnemy::is_alive);
+            let is_non_combat_progress_scene = !has_living_enemies
+                && !current_is_finale
+                && current_scene.is_some_and(|n| {
+                    !matches!(
+                        n.kind,
+                        dnd_domain::scenario::SceneKind::Combat
+                            | dnd_domain::scenario::SceneKind::BossFinale
+                    )
+                });
+            let any_rolled_slot = window.slots.values().any(|s| {
+                matches!(
+                    s,
+                    PlayerSlotState::ActionRecorded {
+                        locked_roll: Some(_),
+                        ..
+                    }
+                )
+            });
+            let any_roll_succeeded = window.slots.values().any(|s| match s {
+                PlayerSlotState::ActionRecorded {
+                    locked_roll: Some(roll),
+                    stakes: Some(st),
+                    ..
+                } => st
+                    .dc
+                    .is_some_and(|dc| classify_roll_outcome(roll, dc).is_success()),
+                PlayerSlotState::ActionRecorded {
+                    confirmed: true,
+                    stakes: Some(st),
+                    ..
+                } => st.chosen_branch == StakesChoice::SafeFallback || !st.requires_roll(),
+                _ => false,
+            });
+            let already_ticked = pending_events
+                .iter()
+                .any(|e| matches!(e, GameEvent::ClockAdvanced { .. }));
+            let next_unrevealed_clue = || -> Option<String> {
+                let node = current_scene?;
+                node.clues.iter().find_map(|clue| {
+                    let needle = clue.trim().to_lowercase();
+                    if needle.is_empty() {
+                        return None;
+                    }
+                    let seen_prev = prev_summary.as_ref().is_some_and(|s| {
+                        s.entries
+                            .iter()
+                            .any(|e| e.text.to_lowercase().contains(&needle))
+                    });
+                    let seen_now = entries
+                        .iter()
+                        .any(|e| e.text.to_lowercase().contains(&needle));
+                    (!seen_prev && !seen_now).then(|| clue.clone())
+                })
+            };
+
+            if is_non_combat_progress_scene
+                && next_scene.is_none()
+                && projection.scene_window_streak >= 1
+                && let Some(edge) =
+                    current_scene.and_then(|node| node.edges.iter().find(|e| !e.requires_vote))
+            {
+                next_scene = Some(edge.to.0.clone());
+                if !any_roll_succeeded {
+                    if !already_ticked
+                        && let Ok(Some((clock, current))) =
+                            self.current_clock_state(campaign_id, &scenario).await
+                        && current < clock.max.saturating_sub(1)
+                    {
+                        let next_val = current.saturating_add(1);
+                        pending_events.push(GameEvent::ClockAdvanced {
+                            campaign_id: campaign_id.clone(),
+                            clock_name: clock.name.clone(),
+                            new_value: next_val,
+                            max_value: clock.max,
+                            reason: "Вынужденный прорыв под давлением времени".to_owned(),
+                        });
+                        state_changes.push(format!(
+                            "{}: {current} -> {next_val}/{}",
+                            dnd_domain::scenario::format_clock_label(&clock.name),
+                            clock.max
+                        ));
+                    }
+                    let line =
+                        "Вынужденный прорыв, отряд продвигается дальше под давлением обстоятельств"
+                            .to_owned();
+                    state_changes.push(line.clone());
+                    entries.push(EpistemicEntry::new(
+                        Uuid::new_v4().to_string(),
+                        campaign_id.clone(),
+                        EpistemicStatus::ObservedFact,
+                        line,
+                        campaign.turn,
+                    ));
+                } else if state_changes.is_empty() {
+                    let line = next_unrevealed_clue().map_or_else(
+                        || "Отряд находит зацепку и продвигается дальше".to_owned(),
+                        |clue| format!("Найдена зацепка, {clue}"),
+                    );
+                    state_changes.push(line.clone());
+                    entries.push(EpistemicEntry::new(
+                        Uuid::new_v4().to_string(),
+                        campaign_id.clone(),
+                        EpistemicStatus::ObservedFact,
+                        line,
+                        campaign.turn,
+                    ));
+                }
+            } else if any_rolled_slot && next_scene.is_none() && state_changes.is_empty() {
+                if any_roll_succeeded {
+                    let line = next_unrevealed_clue().map_or_else(
+                        || "Действие открывает новую деталь обстановки".to_owned(),
+                        |clue| format!("Найдена зацепка, {clue}"),
+                    );
+                    state_changes.push(line.clone());
+                    entries.push(EpistemicEntry::new(
+                        Uuid::new_v4().to_string(),
+                        campaign_id.clone(),
+                        EpistemicStatus::ObservedFact,
+                        line,
+                        campaign.turn,
+                    ));
+                } else if !already_ticked
+                    && let Ok(Some((clock, current))) =
+                        self.current_clock_state(campaign_id, &scenario).await
+                    && current + 1 < clock.max
+                {
+                    let next_val = current.saturating_add(1);
+                    pending_events.push(GameEvent::ClockAdvanced {
+                        campaign_id: campaign_id.clone(),
+                        clock_name: clock.name.clone(),
+                        new_value: next_val,
+                        max_value: clock.max,
+                        reason: "Осложнение после неудачной попытки".to_owned(),
+                    });
+                    state_changes.push(format!(
+                        "{}: {current} -> {next_val}/{}",
+                        dnd_domain::scenario::format_clock_label(&clock.name),
+                        clock.max
+                    ));
+                } else {
+                    state_changes
+                        .push("Осложнение, обстановка вокруг отряда накаляется".to_owned());
+                }
+            }
+        }
+
         // Track consecutive misses in multiplayer: auto-pause Pending players after 2 misses in a row.
         let prev_closed = self.storage.get_last_closed_window(campaign_id).await?;
         let mut auto_paused_users: HashSet<UserId> = HashSet::new();
@@ -3522,6 +3681,29 @@ impl TurnCoordinator {
                 }
             }
         }
+
+        let living_enemies_remain = projection
+            .active_enemies
+            .iter()
+            .any(dnd_domain::scenario::CombatEnemy::is_alive);
+        let enemy_defeated_this_turn = pending_events
+            .iter()
+            .any(|e| matches!(e, GameEvent::EnemyDamaged { defeated: true, .. }));
+        let hero_downed_this_turn = pending_events.iter().any(|e| {
+            matches!(
+                e,
+                GameEvent::ConditionApplied {
+                    condition: Condition::Unconscious,
+                    ..
+                }
+            )
+        });
+        let narration = crate::storyteller::sanitize_public_narration(
+            &narration,
+            living_enemies_remain,
+            enemy_defeated_this_turn,
+            hero_downed_this_turn,
+        );
 
         let mut all_events: Vec<(GameEvent, u64)> =
             pending_events.into_iter().map(|ev| (ev, now_ms)).collect();
@@ -3618,6 +3800,13 @@ impl TurnCoordinator {
 
         // Sync O(1) campaign projection for next turn.
         crate::v012::sync_projection_for_scene(&mut projection, active_scenario, &next_scene_id);
+        if window.kind == WindowKind::Action && !used_vote_extension {
+            if next_scene_id == window.scene_id {
+                projection.scene_window_streak = projection.scene_window_streak.saturating_add(1);
+            } else {
+                projection.scene_window_streak = 0;
+            }
+        }
         projection.aided_users.clear();
         projection.complications_pending = 0;
         if let Some((ev_clock, _)) = all_events
@@ -4381,6 +4570,21 @@ impl TurnCoordinator {
         let mut finale_finished = false;
         let mut clock_maxed_in_finale = false;
         let mut enemy_attacked_this_turn = false;
+        let has_player_crit = window.slots.values().any(|slot| match slot {
+            PlayerSlotState::ActionRecorded {
+                locked_roll: Some(roll),
+                stakes,
+                ..
+            } => {
+                roll.natural_d20() == Some(20)
+                    || stakes.as_ref().and_then(|s| s.dc).is_some_and(|dc| {
+                        classify_roll_outcome(roll, dc) == RollOutcome::CriticalSuccess
+                    })
+            }
+            _ => false,
+        });
+        let mut staggered_enemies: HashSet<String> = HashSet::new();
+        let mut stagger_logged: HashSet<String> = HashSet::new();
 
         for _step in 0..MAX_DM_STEPS {
             let response = self
@@ -5138,6 +5342,13 @@ impl TurnCoordinator {
                         };
                         let (notes, evs) =
                             crate::v012::apply_damage_to_enemy(enemy, dmg, &campaign.id);
+                        if evs
+                            .iter()
+                            .any(|e| matches!(e, GameEvent::BossPhaseChanged { .. }))
+                            || has_player_crit
+                        {
+                            staggered_enemies.insert(enemy.id.clone());
+                        }
                         state_changes.extend(notes);
                         pending_events.extend(evs);
                         messages.push(tool_message(
@@ -5183,12 +5394,39 @@ impl TurnCoordinator {
                             ));
                             continue;
                         };
+                        let single_living_staggered = has_player_crit
+                            && staggered_enemies.is_empty()
+                            && projection
+                                .active_enemies
+                                .iter()
+                                .filter(|e| e.is_alive())
+                                .count()
+                                == 1;
+                        if staggered_enemies.contains(&enemy.id) || single_living_staggered {
+                            enemy_attacked_this_turn = true;
+                            if stagger_logged.insert(enemy.id.clone()) {
+                                state_changes.push(format!(
+                                    "{} оглушен натиском и теряет ответный удар.",
+                                    enemy.name
+                                ));
+                            }
+                            messages.push(tool_message(
+                                call,
+                                &json!({
+                                    "ok": true,
+                                    "staggered": true,
+                                    "summary": "Противник оглушен натиском и пропускает ответный удар в этом окне.",
+                                }),
+                            ));
+                            continue;
+                        }
                         let mut rng = rand::rng();
-                        let (line, evs) = crate::v012::apply_enemy_attack_to_hero(
+                        let (line, evs) = crate::v012::apply_enemy_attack_to_hero_with_floor(
                             &enemy,
                             sheet,
                             &campaign.id,
                             &mut rng,
+                            campaign.settings.tone != dnd_domain::model::CampaignTone::Brutal,
                         );
                         dirty_heroes.insert(target_uid);
                         enemy_attacked_this_turn = true;
@@ -5812,30 +6050,53 @@ impl TurnCoordinator {
                         | dnd_domain::scenario::SceneKind::BossFinale
                 )
             });
-        if in_combat
-            && !enemy_attacked_this_turn
-            && !finale_finished
-            && next_scene.is_none()
-            && let Some(enemy) = projection
+        let single_living_staggered = has_player_crit
+            && staggered_enemies.is_empty()
+            && projection
                 .active_enemies
                 .iter()
-                .find(|e| e.is_alive())
-                .cloned()
-        {
-            let target_uid = buffered_heroes
-                .values()
-                .filter(|h| h.hp_current > 0)
-                .max_by_key(|h| h.hp_current)
-                .map(|h| h.owner);
-            if let Some(uid) = target_uid
-                && let Some(sheet) = buffered_heroes.get_mut(&uid)
+                .filter(|e| e.is_alive())
+                .count()
+                == 1;
+        if in_combat && !enemy_attacked_this_turn && !finale_finished && next_scene.is_none() {
+            if let Some(enemy) = (!single_living_staggered)
+                .then(|| {
+                    projection
+                        .active_enemies
+                        .iter()
+                        .find(|e| e.is_alive() && !staggered_enemies.contains(&e.id))
+                        .cloned()
+                })
+                .flatten()
             {
-                let mut rng = rand::rng();
-                let (line, evs) =
-                    crate::v012::apply_enemy_attack_to_hero(&enemy, sheet, &campaign.id, &mut rng);
-                dirty_heroes.insert(uid);
-                state_changes.push(line);
-                pending_events.extend(evs);
+                let target_uid = buffered_heroes
+                    .values()
+                    .filter(|h| h.hp_current > 0)
+                    .max_by_key(|h| h.hp_current)
+                    .map(|h| h.owner);
+                if let Some(uid) = target_uid
+                    && let Some(sheet) = buffered_heroes.get_mut(&uid)
+                {
+                    let mut rng = rand::rng();
+                    let (line, evs) = crate::v012::apply_enemy_attack_to_hero_with_floor(
+                        &enemy,
+                        sheet,
+                        &campaign.id,
+                        &mut rng,
+                        campaign.settings.tone != dnd_domain::model::CampaignTone::Brutal,
+                    );
+                    dirty_heroes.insert(uid);
+                    state_changes.push(line);
+                    pending_events.extend(evs);
+                }
+            } else if let Some(staggered) = projection.active_enemies.iter().find(|e| {
+                e.is_alive() && (single_living_staggered || staggered_enemies.contains(&e.id))
+            }) && stagger_logged.insert(staggered.id.clone())
+            {
+                state_changes.push(format!(
+                    "{} оглушен натиском и теряет ответный удар.",
+                    staggered.name
+                ));
             }
         }
         let narration = narration_parts.join("\n\n");

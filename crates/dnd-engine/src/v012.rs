@@ -47,6 +47,7 @@ pub fn initial_projection(scenario: &ScenarioGraph, start_scene_id: &str) -> Cam
     let start_node = scenario.scenes.get(&SceneId(start_scene_id.to_owned()));
     CampaignProjection {
         current_scene_id: start_scene_id.to_owned(),
+        scene_window_streak: 0,
         current_act: scenario.current_act.max(1),
         front_clock_current: scenario.front.current,
         short_rests_taken: 0,
@@ -71,6 +72,7 @@ pub fn sync_projection_for_scene(
         return;
     }
     next_scene_id.clone_into(&mut projection.current_scene_id);
+    projection.scene_window_streak = 0;
     if let Some(node) = scenario.scenes.get(&SceneId(next_scene_id.to_owned())) {
         projection.active_enemies.clone_from(&node.enemies);
         projection.active_track.clone_from(&node.track);
@@ -297,6 +299,18 @@ pub fn apply_enemy_attack_to_hero<R: Rng + ?Sized>(
     campaign_id: &CampaignId,
     rng: &mut R,
 ) -> (String, Vec<GameEvent>) {
+    apply_enemy_attack_to_hero_with_floor(enemy, target, campaign_id, rng, false)
+}
+
+/// Execute a deterministic enemy attack roll against `target.ac`, optionally preventing
+/// a full-HP hero (`hp_max > 1`) from dropping straight to `0 HP` in a single hit.
+pub fn apply_enemy_attack_to_hero_with_floor<R: Rng + ?Sized>(
+    enemy: &CombatEnemy,
+    target: &mut CharacterSheet,
+    campaign_id: &CampaignId,
+    rng: &mut R,
+    prevent_full_hp_oneshot: bool,
+) -> (String, Vec<GameEvent>) {
     let out = resolve_enemy_attack(enemy, target, rng);
     let mut events = vec![GameEvent::EnemyAttacked {
         campaign_id: campaign_id.clone(),
@@ -309,8 +323,19 @@ pub fn apply_enemy_attack_to_hero<R: Rng + ?Sized>(
         target_ac: out.target_ac,
         damage: out.damage,
     }];
-    let line = if out.hit {
-        let (hp_delta, temp_delta, went_down) = apply_damage_to_hero(target, out.damage);
+    let was_full_hp = target.hp_max > 1 && target.hp_current >= i32::from(target.hp_max);
+    let temp_before = i32::from(target.temp_hp);
+    let old_hp = target.hp_current;
+    let floored = out.hit && prevent_full_hp_oneshot && was_full_hp;
+    let applied_damage = if floored {
+        out.damage.min(temp_before + old_hp - 1)
+    } else {
+        out.damage
+    };
+    let floor_kicked_in = floored && out.damage >= temp_before + old_hp;
+    let mut line = if out.hit {
+        let (hp_delta, temp_delta, raw_went_down) = apply_damage_to_hero(target, applied_damage);
+        let went_down = raw_went_down && !floored;
         events.push(GameEvent::HpChanged {
             campaign_id: campaign_id.clone(),
             character: target.id.clone(),
@@ -341,7 +366,7 @@ pub fn apply_enemy_attack_to_hero<R: Rng + ?Sized>(
             enemy.to_hit,
             out.total,
             crit,
-            out.damage,
+            applied_damage,
             target.hp_current,
             target.hp_max,
             down
@@ -353,6 +378,9 @@ pub fn apply_enemy_attack_to_hero<R: Rng + ?Sized>(
             enemy.name, target.name, out.target_ac, out.d20_roll, enemy.to_hit, out.total, fumble
         )
     };
+    if floor_kicked_in {
+        line.push_str(" (устоял на 1 HP!)");
+    }
     (line, events)
 }
 
@@ -1676,5 +1704,102 @@ mod tests {
         assert_eq!(stub.title, "Записка");
         let saved_secret = storage.get_party_secret(&stub.id).await.unwrap().unwrap();
         assert_eq!(saved_secret.body, "СЕКРЕТ-99");
+    }
+
+    #[test]
+    fn full_hp_oneshot_protection_clamps_to_one_hp_unless_brutal() {
+        use rand::SeedableRng as _;
+        let cid = CampaignId("c-floor".into());
+        let enemy = CombatEnemy {
+            id: "b1".into(),
+            name: "Хранитель".into(),
+            hp_current: 30,
+            hp_max: 30,
+            ac: 14,
+            to_hit: 20,
+            damage_formula: "12".into(),
+            damage_type: "necrotic".into(),
+            is_boss: true,
+            phase: 1,
+            max_phases: 2,
+            telegraphed_attack: None,
+            defeated: false,
+        };
+        let mut base = dnd_rules::pregens::build_pregen(
+            dnd_rules::pregens::PregenArchetype::Rogue,
+            dnd_domain::model::CharacterId("c-r".into()),
+            cid.clone(),
+            UserId(1),
+        );
+        base.hp_max = 9;
+        base.hp_current = 9;
+        base.temp_hp = 0;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let mut protected = base.clone();
+        let (line, evs) =
+            apply_enemy_attack_to_hero_with_floor(&enemy, &mut protected, &cid, &mut rng, true);
+        if evs
+            .iter()
+            .any(|e| matches!(e, GameEvent::EnemyAttacked { hit: true, .. }))
+        {
+            assert_eq!(protected.hp_current, 1);
+            assert!(!protected.conditions.contains(&Condition::Unconscious));
+            assert!(line.contains("устоял на 1 HP!"), "{line}");
+            let delta = evs.iter().find_map(|e| match e {
+                GameEvent::HpChanged { delta, .. } => Some(*delta),
+                _ => None,
+            });
+            assert_eq!(delta, Some(-8));
+        }
+
+        // Loop over deterministic seeds until we guarantee a hit for brutal & wounded assertions.
+        let hit_seed = (0u64..100)
+            .find(|&seed| {
+                let mut r = rand::rngs::StdRng::seed_from_u64(seed);
+                let mut s = base.clone();
+                let (_, e) =
+                    apply_enemy_attack_to_hero_with_floor(&enemy, &mut s, &cid, &mut r, false);
+                e.iter()
+                    .any(|ev| matches!(ev, GameEvent::EnemyAttacked { hit: true, .. }))
+            })
+            .expect("must hit within 100 seeds");
+
+        let mut brutal = base.clone();
+        let mut r_brutal = rand::rngs::StdRng::seed_from_u64(hit_seed);
+        let (b_line, b_evs) =
+            apply_enemy_attack_to_hero_with_floor(&enemy, &mut brutal, &cid, &mut r_brutal, false);
+        assert_eq!(brutal.hp_current, 0, "{b_line}");
+        assert!(brutal.conditions.contains(&Condition::Unconscious));
+        assert!(b_evs.iter().any(|e| matches!(
+            e,
+            GameEvent::ConditionApplied {
+                condition: Condition::Unconscious,
+                ..
+            }
+        )));
+
+        let mut safe_full = base.clone();
+        let mut r_safe = rand::rngs::StdRng::seed_from_u64(hit_seed);
+        let (s_line, s_evs) =
+            apply_enemy_attack_to_hero_with_floor(&enemy, &mut safe_full, &cid, &mut r_safe, true);
+        assert_eq!(safe_full.hp_current, 1, "{s_line}");
+        assert!(!safe_full.conditions.contains(&Condition::Unconscious));
+        assert!(s_line.contains("устоял на 1 HP!"), "{s_line}");
+        assert_eq!(
+            s_evs.iter().find_map(|e| match e {
+                GameEvent::HpChanged { delta, .. } => Some(*delta),
+                _ => None,
+            }),
+            Some(-8)
+        );
+
+        let mut wounded = base;
+        wounded.hp_current = 5;
+        let mut r_wounded = rand::rngs::StdRng::seed_from_u64(hit_seed);
+        let (w_line, _) =
+            apply_enemy_attack_to_hero_with_floor(&enemy, &mut wounded, &cid, &mut r_wounded, true);
+        assert_eq!(wounded.hp_current, 0, "{w_line}");
+        assert!(wounded.conditions.contains(&Condition::Unconscious));
     }
 }
