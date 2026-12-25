@@ -662,6 +662,7 @@ async fn sweep_expired_windows_isolates_campaign_failures() {
             .map(|edge| VoteOption {
                 id: edge.to.0.clone(),
                 label: edge.label.clone(),
+                hint: edge.hint.clone(),
             })
             .collect(),
         votes: BTreeMap::new(),
@@ -970,6 +971,7 @@ async fn oneshot_at_route_vote(
             .map(|edge| VoteOption {
                 id: edge.to.0.clone(),
                 label: edge.label.clone(),
+                hint: edge.hint.clone(),
             })
             .collect(),
         votes: BTreeMap::new(),
@@ -1837,10 +1839,12 @@ async fn vote_window_reply_answers_question_without_consuming_vote() {
             VoteOption {
                 id: "dock_alley".into(),
                 label: "Переулок".into(),
+                hint: None,
             },
             VoteOption {
                 id: "bridge_talk".into(),
                 label: "Мост".into(),
+                hint: None,
             },
         ],
         votes: BTreeMap::new(),
@@ -2745,10 +2749,12 @@ async fn stale_closing_reclaim_poisoned_fallback_and_empty_vote_pause() {
             VoteOption {
                 id: "ambush".into(),
                 label: "Ход".into(),
+                hint: None,
             },
             VoteOption {
                 id: "negotiation".into(),
                 label: "Мост".into(),
+                hint: None,
             },
         ],
         votes: BTreeMap::new(),
@@ -2942,10 +2948,12 @@ async fn three_consecutive_empty_vote_deadlines_preserve_scene_memory_and_threat
             dnd_domain::window::VoteOption {
                 id: "dock".into(),
                 label: "К пристани".into(),
+                hint: None,
             },
             dnd_domain::window::VoteOption {
                 id: "crypt".into(),
                 label: "К склепу".into(),
+                hint: None,
             },
         ],
         votes: BTreeMap::new(),
@@ -3013,6 +3021,7 @@ async fn three_consecutive_empty_vote_deadlines_preserve_scene_memory_and_threat
         options: vec![dnd_domain::window::VoteOption {
             id: "dock".into(),
             label: "К пристани".into(),
+            hint: None,
         }],
         votes: BTreeMap::new(),
         tie_breaker: dnd_domain::window::TieBreaker::CaptainThenRandom,
@@ -3388,4 +3397,196 @@ async fn finale_opus_71_reserves_downed_note_checks_all_outcomes_and_secret_leak
     );
     assert!(!leaked.contains("ритуал"), "{leaked}");
     assert!(leaked.contains("Отряд добился победы."), "{leaked}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn playtest_74_ambiguous_move_clarifies_once_then_proceeds_and_clock_dedup() {
+    let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+    storage.migrate().await.unwrap();
+    let scenario = starter_oneshot_ashen_dawn();
+    let llm = Arc::new(MockLlmProvider::new(vec![resp_tools(vec![tool_call(
+        "s1",
+        "propose_stakes",
+        json!({
+            "understood_intent": "Свернул в темный ход под стеной",
+            "check_label": "Скрытность",
+            "ability": "dex",
+            "skill": "stealth",
+            "is_save": false,
+            "difficulty_label": "Умеренная",
+            "dc": 11,
+            "failure_cost": "Шум поднимет дозор",
+            "safe_fallback": "Двигаться осторожно"
+        }),
+    )])]));
+    let coordinator = TurnCoordinator::new(
+        storage.clone(),
+        llm.clone(),
+        "mock".into(),
+        scenario.clone(),
+    );
+
+    let (camp, _) = coordinator
+        .start_oneshot(-9374, None, UserId(1), WindowPreset::Standard12h, 1_000)
+        .await
+        .unwrap();
+    let sheet = coordinator
+        .join_with_pregen(&camp.id, UserId(1), PregenArchetype::Rogue)
+        .await
+        .unwrap();
+    let note = sheet.hook_note.expect("hook_note on starter pregen");
+    assert!(note.contains("учеников гильдии"), "{note}");
+    assert!(!note.contains('\u{0451}'), "{note}");
+    assert!(!note.contains('\u{2014}'), "{note}");
+    assert!(!note.contains('\u{202f}'), "{note}");
+
+    let west_arch = &scenario.scenes[&SceneId("west-arch".into())];
+    let opts = build_vote_options(west_arch, &scenario);
+    assert_eq!(opts.len(), 2);
+    assert!(opts.iter().all(|o| o.hint.is_some()));
+
+    let mut secret_scenario = scenario.clone();
+    secret_scenario.concept = Some(dnd_domain::scenario::ScenarioConcept {
+        hidden_truth: "часовых не видно".into(),
+        dark_twist_active: true,
+        ..Default::default()
+    });
+    let scrubbed = build_vote_options(west_arch, &secret_scenario);
+    assert!(scrubbed[0].hint.is_none());
+
+    let mut w = storage.get_open_window(&camp.id).await.unwrap().unwrap();
+    w.scene_id = "west-arch".into();
+    storage.upsert_window(&w).await.unwrap();
+
+    // F3: clear destination or substring verb must NOT trigger a clarifying question.
+    assert!(detect_ambiguous_move("бегу к мосту", &scenario, "west-arch", None).is_none());
+    assert!(detect_ambiguous_move("убью врага", &scenario, "west-arch", None).is_none());
+    assert!(
+        detect_ambiguous_move("применяю предмет жетон", &scenario, "west-arch", None).is_none()
+    );
+
+    let first = coordinator
+        .submit_action(&camp.id, UserId(1), "начинаю убегать".into(), 10, 1_500)
+        .await
+        .unwrap();
+    match first {
+        SubmitOutcome::QuestionAnswered { answer } => {
+            assert!(answer.ends_with('?'), "{answer}");
+            assert!(answer.chars().count() <= 160, "{answer}");
+        }
+        SubmitOutcome::ActionRecorded { .. } => {
+            panic!("expected clarifying question, got {first:?}")
+        }
+    }
+    assert!(llm.recorded_requests().is_empty());
+    let still_open = storage.get_open_window(&camp.id).await.unwrap().unwrap();
+    assert!(matches!(
+        still_open.slots.get(&UserId(1)),
+        Some(PlayerSlotState::Pending)
+    ));
+
+    let second = coordinator
+        .submit_action(
+            &camp.id,
+            UserId(1),
+            "Ухожу в темный ход под стеной".into(),
+            11,
+            1_600,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(second, SubmitOutcome::ActionRecorded { .. }));
+
+    let shift_events = vec![(
+        GameEvent::ClockAdvanced {
+            campaign_id: camp.id.clone(),
+            clock_name: "Часы ритуала".into(),
+            new_value: 1,
+            max_value: 4,
+            reason: "Резервная причина".into(),
+        },
+        2_000,
+    )];
+    let (shift, is_front) = build_clock_shift(&shift_events, &scenario).expect("clock_shift");
+    assert!(is_front);
+    assert!(
+        shift.contains(&scenario.front.escalation_steps[0]),
+        "{shift}"
+    );
+    let non_front_events = vec![(
+        GameEvent::ClockAdvanced {
+            campaign_id: camp.id.clone(),
+            clock_name: "Таймер моста".into(),
+            new_value: 1,
+            max_value: 3,
+            reason: "Опоры скрипят".into(),
+        },
+        2_100,
+    )];
+    let (nf_shift, nf_is_front) =
+        build_clock_shift(&non_front_events, &scenario).expect("non-front clock_shift");
+    assert!(!nf_is_front);
+    assert!(nf_shift.contains("Опоры скрипят"), "{nf_shift}");
+    assert!(!nf_shift.contains(&scenario.front.escalation_steps[0]));
+    let mut leaked_clock = scenario.clone();
+    leaked_clock.concept = Some(dnd_domain::scenario::ScenarioConcept {
+        hidden_truth: scenario.front.escalation_steps[0].clone(),
+        dark_twist_active: true,
+        ..Default::default()
+    });
+    assert!(build_clock_shift(&shift_events, &leaked_clock).is_none());
+
+    let mut hyp = EpistemicEntry::new(
+        "h1",
+        camp.id.clone(),
+        EpistemicStatus::Hypothesis,
+        "Возможно, ловушка.",
+        TurnNumber(1),
+    );
+    hyp.pinned = true;
+    let mut resolved = EpistemicEntry::new(
+        "r1",
+        camp.id.clone(),
+        EpistemicStatus::ObservedFact,
+        "Старый факт.",
+        TurnNumber(1),
+    );
+    resolved.resolved = true;
+    let svc = EpistemicEntry::new(
+        "s1",
+        camp.id.clone(),
+        EpistemicStatus::ObservedFact,
+        "[Закрыто: s1] внутренняя пометка",
+        TurnNumber(1),
+    );
+    let f1 = EpistemicEntry::new(
+        "f1",
+        camp.id.clone(),
+        EpistemicStatus::ObservedFact,
+        "В нише засада.",
+        TurnNumber(1),
+    );
+    let f2 = EpistemicEntry::new(
+        "f2",
+        camp.id.clone(),
+        EpistemicStatus::ObservedFact,
+        "Западный выход завален.",
+        TurnNumber(1),
+    );
+    let f3 = EpistemicEntry::new(
+        "f3",
+        camp.id.clone(),
+        EpistemicStatus::ObservedFact,
+        "Лишний третий факт.",
+        TurnNumber(1),
+    );
+    let extracted = extract_choice_facts(&[hyp, resolved, svc, f1, f2, f3], &[], &scenario, true);
+    assert_eq!(
+        extracted,
+        vec![
+            "В нише засада.".to_owned(),
+            "Западный выход завален.".to_owned(),
+        ]
+    );
 }

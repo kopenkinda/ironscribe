@@ -172,6 +172,8 @@ pub enum PlayerSlotState {
 pub struct VoteOption {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,10 +575,12 @@ mod tests {
                 VoteOption {
                     id: "crypt".into(),
                     label: "Склеп".into(),
+                    hint: None,
                 },
                 VoteOption {
                     id: "tavern".into(),
                     label: "Таверна".into(),
+                    hint: None,
                 },
             ],
             votes: BTreeMap::new(),

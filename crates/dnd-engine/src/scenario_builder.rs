@@ -254,6 +254,56 @@ impl TurnCoordinator {
     }
 }
 
+/// Короткая публичная связь персонажа с открывающим крюком сцены (без секретов мастера).
+fn hook_note_for(
+    scenario: &ScenarioGraph,
+    archetype: PregenArchetype,
+    themed_pregen: Option<&ScenarioPregen>,
+) -> Option<String> {
+    let hook = scenario
+        .story_hooks
+        .iter()
+        .find(|hook| {
+            hook.pregen_archetype
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(archetype.id()))
+        })
+        .filter(|hook| !hook.setup_hint.trim().is_empty() || !hook.title.trim().is_empty());
+    if let Some(hook) = hook {
+        let title = truncate_chars(&sanitize_prompt_data(hook.title.trim()), 80);
+        let setup = truncate_chars(&sanitize_prompt_data(hook.setup_hint.trim()), 120);
+        let raw = if title.is_empty() {
+            setup
+        } else if setup.is_empty() {
+            format!("Связано с «{title}».")
+        } else {
+            format!("Связано с «{title}». {setup}")
+        };
+        let note = crate::storyteller::normalize_ru_summary(&raw);
+        return (!note.is_empty()).then(|| truncate_chars(&note, 160));
+    }
+    if let Some(pregen) = themed_pregen {
+        let role = sanitize_prompt_data(pregen.role_label.trim());
+        if !role.is_empty() {
+            let note =
+                crate::storyteller::normalize_ru_summary(&format!("Роль в истории, {role}."));
+            return (!note.is_empty()).then(|| truncate_chars(&note, 160));
+        }
+    }
+    if scenario.id == "ashen-dawn" {
+        let tie = match archetype {
+            PregenArchetype::Fighter => {
+                "Взялся разыскать пропавших учеников гильдии ради долга перед ремесленниками."
+            }
+            PregenArchetype::Rogue => "Слышал в портовых закоулках, куда увели учеников гильдии.",
+            PregenArchetype::Cleric => "Обещал семьям вернуть учеников гильдии невредимыми.",
+            PregenArchetype::Wizard => "Ищет записи, которые унесли вместе с учениками гильдии.",
+        };
+        return Some(tie.to_owned());
+    }
+    None
+}
+
 pub(crate) fn build_pregen_for_scenario(
     scenario: &ScenarioGraph,
     archetype: PregenArchetype,
@@ -307,6 +357,20 @@ pub(crate) fn build_pregen_for_scenario(
             });
         }
     }
+    let mut hook_note = hook_note_for(scenario, archetype, themed);
+    if let Some(concept) = scenario.concept.as_ref()
+        && let Some(note) = hook_note.as_deref()
+        && secret_leaks_into_intro(
+            [
+                concept.hidden_truth.as_str(),
+                concept.catastrophe_outcome.as_str(),
+            ],
+            [note],
+        )
+    {
+        hook_note = None;
+    }
+    sheet.hook_note = hook_note;
     sheet
 }
 
@@ -533,7 +597,11 @@ pub(crate) fn create_scenario_tool() -> ToolDefinition {
                                     "properties": {
                                         "to": { "type": "string" },
                                         "label": { "type": "string" },
-                                        "requires_vote": { "type": "boolean" }
+                                        "requires_vote": { "type": "boolean" },
+                                        "hint": {
+                                            "type": "string",
+                                            "description": "Короткая публичная подсказка для игрока о видимом шансе, риске или цене маршрута (без спойлеров и секретов мастера)"
+                                        }
                                     },
                                     "required": ["to", "label", "requires_vote"]
                                 }
@@ -731,6 +799,16 @@ pub(crate) fn parse_generated_scenario_with_twist(
                             .get("requires_vote")
                             .and_then(Value::as_bool)
                             .ok_or_else(|| format!("{eloc}.requires_vote: ожидается bool"))?,
+                        hint: edge
+                            .get("hint")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| {
+                                let cleaned = truncate_chars(&sanitize_prompt_data(s), 160);
+                                crate::storyteller::normalize_ru_summary(&cleaned)
+                            })
+                            .filter(|s| !s.is_empty()),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?,

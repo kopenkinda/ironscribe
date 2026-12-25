@@ -425,6 +425,7 @@ pub fn append_fallback_next_act(
             to: entry_id.clone(),
             label: format!("Перейти к акту {next_act}"),
             requires_vote: false,
+            hint: None,
         }];
     }
 
@@ -452,11 +453,13 @@ pub fn append_fallback_next_act(
                     to: branch_a.clone(),
                     label: "Проникнуть тайно".into(),
                     requires_vote: true,
+                    hint: None,
                 },
                 SceneEdge {
                     to: branch_b.clone(),
                     label: "Броситься в погоню".into(),
                     requires_vote: true,
+                    hint: None,
                 },
             ],
             no_vote_world_event: None,
@@ -481,6 +484,7 @@ pub fn append_fallback_next_act(
                 to: finale_id.clone(),
                 label: "Выйти к логову врага".into(),
                 requires_vote: false,
+                hint: None,
             }],
             no_vote_world_event: None,
             kind: SceneKind::Heist,
@@ -511,6 +515,7 @@ pub fn append_fallback_next_act(
                 to: finale_id.clone(),
                 label: "Загнать беглеца к финалу".into(),
                 requires_vote: false,
+                hint: None,
             }],
             no_vote_world_event: None,
             kind: SceneKind::Chase,

@@ -3518,15 +3518,10 @@ async fn handle_ui_token_callback(
             ));
 
             if let Some(msg_id) = callback_msg_id {
-                let badge = match (&locked.roll, locked.outcome, locked.ready_to_resolve) {
-                    (Some(r), Some(out), true) => {
-                        format!("🎲 {} · {} (мастер пишет...)", r.total, out.label_ru())
-                    }
-                    (Some(r), Some(out), false) => format!("🎲 {} · {}", r.total, out.label_ru()),
-                    (Some(r), None, true) => format!("🎲 {} (мастер пишет...)", r.total),
-                    (Some(r), None, false) => format!("🎲 {}", r.total),
-                    (None, _, true) => "✅ Подтверждено (мастер пишет...)".to_owned(),
-                    (None, _, false) => "✅ Подтверждено".to_owned(),
+                let badge = match (&locked.roll, locked.outcome) {
+                    (Some(r), Some(out)) => format!("🎲 {} · {}", r.total, out.label_ru()),
+                    (Some(r), None) => format!("🎲 {}", r.total),
+                    (None, _) => "✅ Подтверждено".to_owned(),
                 };
                 set_disabled_result_button(bot, &ctx.metrics, chat, msg_id, &badge).await;
                 schedule_service_cleanup(bot, ctx, chat, msg_id).await;
@@ -3549,6 +3544,23 @@ async fn handle_ui_token_callback(
                 return Ok(());
             }
 
+            if let Some(r) = &locked.roll {
+                ctx.metrics.record_roll(extract_natural_d20(r));
+                let _ = storage
+                    .increment_chat_activity(campaign.telegram_chat_id, 0, 1, 0, now)
+                    .await;
+                log_biz_event(
+                    "dice_roll",
+                    campaign.telegram_chat_id,
+                    cb_chat_title,
+                    Some(&campaign.id.0),
+                    &r.to_string(),
+                );
+            }
+            if locked.ready_to_resolve && callback_msg_id.is_some() {
+                return Ok(());
+            }
+
             let names = load_player_names(ctx, &campaign.id).await;
             let hero_prefix = names
                 .get(&user)
@@ -3557,17 +3569,6 @@ async fn handle_ui_token_callback(
 
             let mut text = match (&locked.roll, locked.outcome) {
                 (Some(r), out) => {
-                    ctx.metrics.record_roll(extract_natural_d20(r));
-                    let _ = storage
-                        .increment_chat_activity(campaign.telegram_chat_id, 0, 1, 0, now)
-                        .await;
-                    log_biz_event(
-                        "dice_roll",
-                        campaign.telegram_chat_id,
-                        cb_chat_title,
-                        Some(&campaign.id.0),
-                        &r.to_string(),
-                    );
                     if let Some(verdict) = out {
                         format!(
                             "{hero_prefix}Бросок: <code>{}</code> ({})",
@@ -3584,9 +3585,8 @@ async fn handle_ui_token_callback(
                 (None, _) => format!("{hero_prefix}Действие зафиксировано."),
             };
 
-            if locked.ready_to_resolve {
-                text.push_str("\n<i>Все сходили, мастер пишет итог хода...</i>");
-            } else if let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
+            if !locked.ready_to_resolve
+                && let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
                 && open_window.id == locked.window_id
             {
                 let waiting = format_waiting_summary(&open_window, &names, !is_private_cb);
@@ -3594,14 +3594,18 @@ async fn handle_ui_token_callback(
                     let _ = write!(text, "\n{waiting}");
                 }
             }
-            if let Err(err) =
-                send_text_html_reply(bot, &ctx.metrics, target, &text, None, reply_to).await
-            {
-                tracing::warn!(
-                    chat_id = redact_chat_id_for_log(chat.0),
-                    error = %err,
-                    "failed to send roll confirmation message"
-                );
+            match send_text_html_reply(bot, &ctx.metrics, target, &text, None, reply_to).await {
+                Ok(sent) if !locked.ready_to_resolve => {
+                    schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(chat.0),
+                        error = %err,
+                        "failed to send roll confirmation message"
+                    );
+                }
             }
         }
         "safe_fallback" => {
@@ -3667,12 +3671,8 @@ async fn handle_ui_token_callback(
             ));
 
             if let Some(msg_id) = callback_msg_id {
-                let badge = if locked.ready_to_resolve {
-                    "🛡 Безопасно (мастер пишет...)"
-                } else {
-                    "🛡 Безопасный вариант"
-                };
-                set_disabled_result_button(bot, &ctx.metrics, chat, msg_id, badge).await;
+                set_disabled_result_button(bot, &ctx.metrics, chat, msg_id, "🛡 Безопасный вариант")
+                    .await;
                 schedule_service_cleanup(bot, ctx, chat, msg_id).await;
             }
 
@@ -3687,6 +3687,9 @@ async fn handle_ui_token_callback(
                     None,
                     "resolved_safe_fallback",
                 );
+                if callback_msg_id.is_some() {
+                    return Ok(());
+                }
             }
 
             let names = load_player_names(ctx, &campaign.id).await;
@@ -3698,9 +3701,8 @@ async fn handle_ui_token_callback(
             if cb.payload["private_stakes"] != true {
                 let _ = write!(text, ": {}", escape_html(&locked.fallback_text));
             }
-            if locked.ready_to_resolve {
-                text.push_str("\n<i>Все сходили, мастер пишет итог хода...</i>");
-            } else if let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
+            if !locked.ready_to_resolve
+                && let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
                 && open_window.id == locked.window_id
             {
                 let waiting = format_waiting_summary(&open_window, &names, !is_private_cb);
@@ -3708,14 +3710,18 @@ async fn handle_ui_token_callback(
                     let _ = write!(text, "\n{waiting}");
                 }
             }
-            if let Err(err) =
-                send_text_html_reply(bot, &ctx.metrics, target, &text, None, reply_to).await
-            {
-                tracing::warn!(
-                    chat_id = redact_chat_id_for_log(chat.0),
-                    error = %err,
-                    "failed to send safe-fallback confirmation message"
-                );
+            match send_text_html_reply(bot, &ctx.metrics, target, &text, None, reply_to).await {
+                Ok(sent) if !locked.ready_to_resolve => {
+                    schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(chat.0),
+                        error = %err,
+                        "failed to send safe-fallback confirmation message"
+                    );
+                }
             }
         }
         "join_fighter" | "join_rogue" | "join_cleric" | "join_wizard" => {
