@@ -4,6 +4,38 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-25
+
+### Для пользователей
+
+- Старт приключений теперь открывается с игровой завязки и короткого скрытого блока атмосферы, а текст в постах делится на абзацы с безопасным жирным выделением.
+- Карточки ставок прямо показывают последствия риска, а под постами сцен появились компактные кнопки действий и номера вариантов с понятными подсказками маршрута.
+- Если заявка неясна, бот задает один уточняющий вопрос до броска. В листе героя видна связь с завязкой. Срок ответа больше не смешивается с продвижением угрозы, а при долгом расчете появляется временное уведомление.
+- Финальные посты явно показывают, как разрешился конфликт и что стало с целью отряда, без противоречий с состоянием героев на `0 HP`.
+- Появилась команда `/illustrations on|off|default` для включения или выключения проверенных обложек в чате (до 4 на приключение, в группах доступна администраторам, по умолчанию в личных сообщениях выключено). Добавлены две новые обложки для смены акта и входа к боссу. Страница проекта `websanya.github.io/ironscribe/` обновлена как интерактивный 3D-стол.
+
+### Added
+
+- Automated campaign playtests and local report runner in `scripts/playtest.py` and `scripts/test-playtest.py` (`#65`, `@e1ementar`).
+- Opt-in illustrated openings (`ILLUSTRATED_CHAT_IDS`) and matching `west-arch` scene-entry cover (`#66`, `#68`, `#42`, `@e1ementar`), extended with `/illustrations [on|off|default]`, migration `0015_v016_illustrations_opt_in.sql` for SQLite and PostgreSQL, durable `<= 4` covers per campaign (`IllustrationClaim::{Inserted, AlreadyClaimed, CapReached}`), and two stripped `1536x1024` baseline JPEG covers (`attic-sanctum-v1.jpg`, `chapter-threshold-v1.jpg`) (`#87`, `#42`).
+- Grounded compact storytelling from confirmed public turn facts (`#67`, `#57`, `@e1ementar`).
+- Published scene action buttons submitted directly from compact turn cards (`#78`, `#41`, `#59`, `@e1ementar`).
+- Interactive 3D tabletop landing page redesign on GitHub Pages (`#75`, `@kopenkinda`).
+- Privacy-safe `d20` telemetry in `dnd-telemetry` (`ironscribe_play_stage_duration_seconds`, `ironscribe_play_events_total`, `ironscribe_play_post_budget_total`, `ironscribe_play_photo_outcomes_total`) with closed enum labels, idempotent `mark_delivery_succeeded -> Result<bool>`, `VoteLockOutcome.already_voted`, explicit `RenderedShortPost.clamped`, unified `active_party_size`, and Grafana panels 29-32 in `deploy/grafana/ironscribe-prometheus.json` (`#88`, `#60`).
+
+### Changed
+
+- Upgraded `tg-raw` to `v0.4.0` (`e4d084c`), `tokio` to `1.55.0` (`#82`, `@dependabot[bot]`), `actions/upload-pages-artifact` to `5.0.1` (`#81`, `@dependabot[bot]`), and `softprops/action-gh-release` to `3.1.0` (`#80`, `@dependabot[bot]`).
+- Hook-first adventure openings preserving full intro order (`#76`, `#57`, `@e1ementar`) and clearer risk consequences on stakes cards (`#77`, `#59`, `@e1ementar`).
+- Observable route hints on `SceneEdge`/`VoteOption`, `<= 32`-char numbered vote buttons, `hook_note` on `CharacterSheet`, separate turn deadline vs shifted world clock lines, solo vs group vote wording, and a `2500ms` resolving notice (`#85`, closes `#74`, `#59`).
+
+### Fixed
+
+- Separated post blocks with blank lines and rendered paired `**...**` spans safely as `<b>...</b>`, splitting raw words before HTML rendering and placing opening atmosphere inside `<tg-spoiler>` (`#83`, closes `#72`).
+- Grounded finale conflict and goal-fate summaries (`WindowResolution.finale_summary`) with `all_heroes_down` contradiction guard, DM secret scrubbing, `0 HP` tail reservation, and absorbed cost line on `pyrrhic`/`dark_twist`/`partial`/`retreat` endings (`#84`, closes `#71`).
+- Asked one exact-token clarifying question before rolling on ambiguous requests, with a separate turn deadline line (`#85`, closes `#74`).
+- Verified ephemeral delivery and handled menu callback errors cleanly (`033e297`).
+
 ## [0.15.0] - 2026-12-21
 
 ### Для пользователей

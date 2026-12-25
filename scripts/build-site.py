@@ -26,8 +26,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.15.0"
-RELEASE_DATE = "2026-12-21"
+VERSION = "0.16.0"
+RELEASE_DATE = "2026-12-25"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
 PERSON_ID = "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -381,6 +381,45 @@ CONTENT = {
 }
 
 
+FOOTER_DESIGN = {
+    "en": ("Dmitrii Kopenkin", "https://github.com/kopenkinda"),
+    "ru": ("Дмитрия Копенкина", "https://github.com/kopenkinda"),
+}
+# Curated human contributors only; dependabot[bot] is excluded by design.
+FOOTER_CONTRIBUTORS = {
+    "en": [
+        ("Nikita Tarasov", "https://github.com/e1ementar", "@e1ementar"),
+        ("Dmitrii Kopenkin", "https://github.com/kopenkinda", "@kopenkinda"),
+    ],
+    "ru": [
+        ("Никита Тарасов", "https://github.com/e1ementar", "@e1ementar"),
+        ("Дмитрий Копенкин", "https://github.com/kopenkinda", "@kopenkinda"),
+    ],
+}
+
+
+def footer_credits_html(lang: str) -> str:
+    """Design credit and contributors as pre-built footer HTML, never escaped."""
+    name, url = FOOTER_DESIGN[lang]
+    joiner = " и " if lang == "ru" else " and "
+    lead = "Участвовали " if lang == "ru" else "Contributors "
+    design_label = "Дизайн" if lang == "ru" else "Design by"
+    people = joiner.join(
+        f'{full} (<a href="{href}">{handle}</a>)' for full, href, handle in FOOTER_CONTRIBUTORS[lang]
+    )
+    return f'{design_label} <a href="{url}">{name}</a>. {lead}{people}.'
+
+
+def footer_credits_md(lang: str) -> str:
+    """Plain-text Markdown mirror of the footer credits."""
+    name, url = FOOTER_DESIGN[lang]
+    joiner = " и " if lang == "ru" else " and "
+    lead = "Участвовали " if lang == "ru" else "Contributors "
+    design_label = "Дизайн" if lang == "ru" else "Design by"
+    people = joiner.join(f"[{full}]({href})" for full, href, _ in FOOTER_CONTRIBUTORS[lang])
+    return f"{design_label} [{name}]({url}). {lead}{people}."
+
+
 def build_json_ld(lang: str) -> str:
     c = CONTENT[lang]
     is_ru = lang == "ru"
@@ -527,6 +566,7 @@ def render_page(lang: str) -> str:
     footer_links_html = "\n".join(
         f'      <a href="{html.escape(url)}">{html.escape(label)}</a>' for label, url in c["footer_links"]
     )
+    footer_credits = footer_credits_html(lang)
 
     return f"""<!DOCTYPE html>
 <html lang="{c['lang']}" data-asset-base="{ab}">
@@ -640,7 +680,10 @@ def render_page(lang: str) -> str:
   </main>
 
   <footer class="bottom">
-    <p>{html.escape(c['footer_note'])}</p>
+    <div>
+      <p>{html.escape(c['footer_note'])}</p>
+      <p class="credits">{footer_credits}</p>
+    </div>
     <nav aria-label="{html.escape(c['nav_footer'])}">
 {footer_links_html}
     </nav>
@@ -721,13 +764,16 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
 - Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
 - Compact single-card turn delivery (`/brief [on|off]`, `SHORT_DELIVERY_ENABLED=true` by default) caps prose length and visible character count, moves oversized roll math into one overflow reply, and stores public turn records in `turn_records` for paginated ephemeral or DM viewing with zero extra LLM calls.
+- Opt-in illustrated scenes (openings and milestones) via `/illustrations [on|off|default]` (chat-level switch, up to 4 reviewed covers per adventure; `default` falls back to `ILLUSTRATED_CHAT_IDS` in groups and stays off in DMs).
+- Privacy-safe `ironscribe_play_*` OpenMetrics aggregates track the play funnel, post budget, and photo outcomes without per-user data.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
 
 ### Non-goals in v{VERSION}
 
 - No Telegram Mini App UI yet.
-- No voice-to-text transcription or live chat image generation.
+- No voice-to-text transcription.
+- No live AI image generation inside chats (reviewed local covers are opt-in via /illustrations).
 - No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
 - No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
@@ -764,6 +810,7 @@ def render_md_mirror(lang: str) -> str:
     lines.extend(["", "```bash", c["code_sqlite"], "```", "", f"## {c['faq_h2']}", ""])
     for q, a in c["faqs"]:
         lines.extend([f"### {q}", "", a, ""])
+    lines.extend([footer_credits_md(lang), ""])
     return "\n".join(lines).rstrip() + "\n"
 
 
