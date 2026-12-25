@@ -293,6 +293,8 @@ pub struct CampaignProjection {
     pub recent_narrations: Vec<String>,
     #[serde(default)]
     pub complications_pending: u8,
+    #[serde(default)]
+    pub scene_window_streak: u8,
 }
 
 impl Default for CampaignProjection {
@@ -310,6 +312,7 @@ impl Default for CampaignProjection {
             pending_level_ups: Vec::new(),
             recent_narrations: Vec::new(),
             complications_pending: 0,
+            scene_window_streak: 0,
         }
     }
 }

@@ -176,9 +176,181 @@ fn scene_transition_fact(intro: &str, kind: PrimaryPostKind) -> Option<String> {
     Some(parts.join(" "))
 }
 
+const ENGLISH_MECHANIC_TAGS: [&str; 17] = [
+    "prone",
+    "unconscious",
+    "stunned",
+    "restrained",
+    "frightened",
+    "poisoned",
+    "blinded",
+    "charmed",
+    "grappled",
+    "paralyzed",
+    "incapacitated",
+    "invisible",
+    "deafened",
+    "petrified",
+    "exhaustion",
+    "advantage",
+    "disadvantage",
+];
+
+fn is_english_mechanic_tag(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    lower.len() >= 3 && ENGLISH_MECHANIC_TAGS.contains(&lower.as_str())
+}
+
+fn replace_phrase_ci(text: &str, from: &str, to: &str) -> String {
+    let src: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = from.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() || src.len() < needle.len() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < src.len() {
+        if i + needle.len() <= src.len()
+            && src[i..i + needle.len()]
+                .iter()
+                .zip(&needle)
+                .all(|(c, n)| c.to_lowercase().next() == Some(*n) && c.to_lowercase().count() == 1)
+        {
+            let first_upper = src[i].is_uppercase();
+            if first_upper {
+                let mut chars = to.chars();
+                if let Some(first) = chars.next() {
+                    out.extend(first.to_uppercase());
+                    out.push_str(chars.as_str());
+                }
+            } else {
+                out.push_str(to);
+            }
+            i += needle.len();
+        } else {
+            out.push(src[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collapse_and_fix_spacing(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_was_space = false;
+    for ch in text.chars() {
+        if ch == ' ' {
+            if !prev_was_space && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            prev_was_space = true;
+        } else if ch == '\n' {
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+            prev_was_space = false;
+        } else {
+            out.push(ch);
+            prev_was_space = false;
+        }
+    }
+    let chars: Vec<char> = out.chars().collect();
+    let mut fixed = String::with_capacity(out.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ' ' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '.' | ',' | '!' | '?' | ':' | ';') {
+                i = j;
+                continue;
+            }
+            fixed.push(' ');
+        } else {
+            fixed.push(chars[i]);
+        }
+        i += 1;
+    }
+    fixed
+}
+
+/// Strip leaked English condition/mechanic tags and scrub false unconscious/death
+/// wording when living enemies remain without any knockout or defeat this turn.
+#[must_use]
+pub fn sanitize_public_narration(
+    text: &str,
+    living_enemies_remain: bool,
+    enemy_defeated_this_turn: bool,
+    hero_downed_this_turn: bool,
+) -> String {
+    let mut result = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '`' {
+                j += 1;
+            }
+            if j < chars.len() {
+                let token: String = chars[start..j].iter().collect();
+                if is_english_mechanic_tag(&token) {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        } else if ch == '(' {
+            let start = i + 1;
+            let mut j = start;
+            let mut depth = 1usize;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '(' {
+                    depth += 1;
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if j < chars.len() {
+                let inner: String = chars[start..j].iter().collect();
+                let inner_trimmed = inner.trim();
+                let stripped = inner_trimmed.trim_matches('`').trim();
+                if is_english_mechanic_tag(inner_trimmed) || is_english_mechanic_tag(stripped) {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        result.push(ch);
+        i += 1;
+    }
+    if living_enemies_remain && !enemy_defeated_this_turn && !hero_downed_this_turn {
+        result = replace_phrase_ci(
+            &result,
+            "отбрасывая врага без сознания",
+            "сбивая врага с равновесия",
+        );
+        result = replace_phrase_ci(&result, "враг без сознания", "враг теряет равновесие");
+        result = replace_phrase_ci(
+            &result,
+            "враг падает без сознания",
+            "враг тяжело отшатывается",
+        );
+        result = replace_phrase_ci(&result, "враг падает замертво", "враг тяжело пошатнулся");
+    }
+    normalize_ru_summary(&collapse_and_fix_spacing(&result))
+}
+
 /// Sanitize fallback copy so errors, service tags, or JSON fragments never surface.
 fn sanitize_fallback_line(raw: &str) -> String {
-    let cleaned = strip_internal_headers(raw);
+    let cleaned = sanitize_public_narration(&strip_internal_headers(raw), false, false, false);
     if cleaned.is_empty()
         || is_service_header(&cleaned)
         || cleaned.contains('{')
@@ -1420,5 +1592,41 @@ mod tests {
         .unwrap();
         assert!(trans.contains("Вы вышли под западную арку."));
         assert!(trans.contains("Слева темный ход, справа мост."));
+    }
+
+    #[test]
+    fn sanitize_public_narration_strips_english_tags_and_false_knockout() {
+        let input =
+            "Джейд падает (`Prone`), получает удар (Advantage), а рядом `Unconscious` враг.";
+        let out = sanitize_public_narration(input, true, false, false);
+        assert!(!out.to_lowercase().contains("prone"), "{out}");
+        assert!(!out.to_lowercase().contains("advantage"), "{out}");
+        assert!(!out.to_lowercase().contains("unconscious"), "{out}");
+        assert!(!out.contains("  "), "{out}");
+        assert!(!out.contains(" ."), "{out}");
+        assert!(!out.contains(" ,"), "{out}");
+
+        let knocked = "Удар проходит, отбрасывая врага без сознания на мокрый камень.";
+        let fixed = sanitize_public_narration(knocked, true, false, false);
+        assert!(fixed.contains("сбивая врага с равновесия"), "{fixed}");
+        assert!(!fixed.contains("без сознания"), "{fixed}");
+
+        assert!(
+            sanitize_public_narration(knocked, true, true, false)
+                .contains("отбрасывая врага без сознания")
+        );
+        assert!(
+            sanitize_public_narration(knocked, true, false, true)
+                .contains("отбрасывая врага без сознания")
+        );
+
+        let prior_downed = "Джейд лежит без сознания на полу.\n\nВторой абзац (`Stunned`) цел.";
+        let preserved = sanitize_public_narration(prior_downed, true, false, false);
+        assert!(
+            preserved.contains("Джейд лежит без сознания"),
+            "{preserved}"
+        );
+        assert!(preserved.contains("\n\nВторой абзац цел."), "{preserved}");
+        assert!(!preserved.to_lowercase().contains("stunned"), "{preserved}");
     }
 }
