@@ -599,10 +599,12 @@ impl Storage for SqliteStorage {
             "INSERT INTO bot_chats
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                 last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled)
+                 last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
+                 illustrations_enabled)
              SELECT ?2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                    last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled
+                    last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
+                    illustrations_enabled
                FROM bot_chats
               WHERE chat_id = ?1
              ON CONFLICT(chat_id) DO UPDATE SET
@@ -618,7 +620,8 @@ impl Storage for SqliteStorage {
                 last_announced_version = COALESCE(bot_chats.last_announced_version, excluded.last_announced_version),
                 changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, excluded.changelog_thread_id),
                 tags_enabled = MAX(bot_chats.tags_enabled, excluded.tags_enabled),
-                short_delivery_enabled = excluded.short_delivery_enabled",
+                short_delivery_enabled = excluded.short_delivery_enabled,
+                illustrations_enabled = COALESCE(bot_chats.illustrations_enabled, excluded.illustrations_enabled)",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -1982,9 +1985,10 @@ impl Storage for SqliteStorage {
             last_announced_version: Option<String>,
             tags_enabled: i64,
             short_delivery_enabled: i64,
+            illustrations_enabled: Option<i64>,
         }
         let row = sqlx::query_as::<_, SettingsRow>(
-            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled, short_delivery_enabled
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled, short_delivery_enabled, illustrations_enabled
                FROM bot_chats
               WHERE chat_id = ?1",
         )
@@ -1998,6 +2002,7 @@ impl Storage for SqliteStorage {
                 last_announced_version: r.last_announced_version,
                 tags_enabled: r.tags_enabled != 0,
                 short_delivery_enabled: r.short_delivery_enabled != 0,
+                illustrations_enabled: r.illustrations_enabled.map(|v| v != 0),
             },
             None => crate::ChatSettings::default(),
         })
@@ -2566,6 +2571,94 @@ impl Storage for SqliteStorage {
         .execute(&self.writer)
         .await?;
         Ok(())
+    }
+
+    async fn set_chat_illustrations_enabled(
+        &self,
+        chat_id: i64,
+        enabled: Option<bool>,
+    ) -> Result<()> {
+        let flag = enabled.map(i64::from);
+        let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, illustrations_enabled, changelog_enabled)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3, 0)
+             ON CONFLICT(chat_id) DO UPDATE SET illustrations_enabled = excluded.illustrations_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(flag)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    async fn try_claim_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+        cover_key: &str,
+        max_per_campaign: u32,
+        now_ms: u64,
+    ) -> Result<crate::IllustrationClaim> {
+        let now = to_i64(now_ms)?;
+        let mut tx = self.writer.begin().await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM campaign_illustrations WHERE campaign_id = ?1 AND slot_key = ?2)",
+        )
+        .bind(&campaign_id.0)
+        .bind(slot_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists {
+            tx.commit().await?;
+            return Ok(crate::IllustrationClaim::AlreadyClaimed);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM campaign_illustrations WHERE campaign_id = ?1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count >= i64::from(max_per_campaign) {
+            tx.commit().await?;
+            return Ok(crate::IllustrationClaim::CapReached);
+        }
+        sqlx::query(
+            "INSERT INTO campaign_illustrations (campaign_id, slot_key, cover_key, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(&campaign_id.0)
+        .bind(slot_key)
+        .bind(cover_key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(crate::IllustrationClaim::Inserted)
+    }
+
+    async fn release_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM campaign_illustrations WHERE campaign_id = ?1 AND slot_key = ?2")
+            .bind(&campaign_id.0)
+            .bind(slot_key)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    async fn count_campaign_illustrations(&self, campaign_id: &CampaignId) -> Result<u32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM campaign_illustrations WHERE campaign_id = ?1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_one(&self.reader)
+        .await?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     async fn upsert_chat_member_tag(&self, rec: &ChatMemberTagRecord) -> Result<()> {
@@ -4621,6 +4714,130 @@ mod tests {
                 .await
                 .unwrap(),
             Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn illustrations_opt_in_migration_and_durable_cap() {
+        use crate::IllustrationClaim;
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+
+        let camp = campaign_fixture("camp-art", -10042);
+        storage.upsert_campaign(&camp).await.unwrap();
+
+        assert_eq!(
+            storage
+                .get_chat_settings(-10042)
+                .await
+                .unwrap()
+                .illustrations_enabled,
+            None
+        );
+        storage
+            .set_chat_illustrations_enabled(-10042, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_chat_settings(-10042)
+                .await
+                .unwrap()
+                .illustrations_enabled,
+            Some(true)
+        );
+        storage.migrate_chat(-10042, -10043).await.unwrap();
+        assert_eq!(
+            storage
+                .get_chat_settings(-10043)
+                .await
+                .unwrap()
+                .illustrations_enabled,
+            Some(true)
+        );
+        storage
+            .set_chat_illustrations_enabled(-10043, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_chat_settings(-10043)
+                .await
+                .unwrap()
+                .illustrations_enabled,
+            Some(false)
+        );
+        storage
+            .set_chat_illustrations_enabled(-10043, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_chat_settings(-10043)
+                .await
+                .unwrap()
+                .illustrations_enabled,
+            None
+        );
+
+        for i in 1..=4u32 {
+            let slot = format!("slot-{i}");
+            assert_eq!(
+                storage
+                    .try_claim_campaign_illustration(
+                        &camp.id,
+                        &slot,
+                        "cover-v1",
+                        4,
+                        1_000 + u64::from(i)
+                    )
+                    .await
+                    .unwrap(),
+                IllustrationClaim::Inserted
+            );
+        }
+        assert_eq!(
+            storage
+                .count_campaign_illustrations(&camp.id)
+                .await
+                .unwrap(),
+            4
+        );
+        // Redelivery of an already-claimed slot stays idempotent at the cap.
+        assert_eq!(
+            storage
+                .try_claim_campaign_illustration(&camp.id, "slot-2", "cover-v1", 4, 2_000)
+                .await
+                .unwrap(),
+            IllustrationClaim::AlreadyClaimed
+        );
+        // A 5th distinct slot is rejected.
+        assert_eq!(
+            storage
+                .try_claim_campaign_illustration(&camp.id, "slot-5", "cover-v1", 4, 2_001)
+                .await
+                .unwrap(),
+            IllustrationClaim::CapReached
+        );
+        // Releasing a failed slot frees budget for the next milestone.
+        storage
+            .release_campaign_illustration(&camp.id, "slot-4")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .count_campaign_illustrations(&camp.id)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            storage
+                .try_claim_campaign_illustration(&camp.id, "slot-5", "cover-v1", 4, 2_002)
+                .await
+                .unwrap(),
+            IllustrationClaim::Inserted
         );
     }
 }

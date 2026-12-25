@@ -555,10 +555,12 @@ impl Storage for PostgresStorage {
             "INSERT INTO bot_chats
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                 last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled)
+                 last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
+                 illustrations_enabled)
              SELECT $2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                    last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled
+                    last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
+                    illustrations_enabled
                FROM bot_chats
               WHERE chat_id = $1
              ON CONFLICT (chat_id) DO UPDATE SET
@@ -574,7 +576,8 @@ impl Storage for PostgresStorage {
                 last_announced_version = COALESCE(bot_chats.last_announced_version, EXCLUDED.last_announced_version),
                 changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, EXCLUDED.changelog_thread_id),
                 tags_enabled = bot_chats.tags_enabled OR EXCLUDED.tags_enabled,
-                short_delivery_enabled = EXCLUDED.short_delivery_enabled",
+                short_delivery_enabled = EXCLUDED.short_delivery_enabled,
+                illustrations_enabled = COALESCE(bot_chats.illustrations_enabled, EXCLUDED.illustrations_enabled)",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -1900,9 +1903,10 @@ impl Storage for PostgresStorage {
             last_announced_version: Option<String>,
             tags_enabled: bool,
             short_delivery_enabled: bool,
+            illustrations_enabled: Option<bool>,
         }
         let row = sqlx::query_as::<_, SettingsRow>(
-            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled, short_delivery_enabled
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled, short_delivery_enabled, illustrations_enabled
                FROM bot_chats
               WHERE chat_id = $1",
         )
@@ -1916,6 +1920,7 @@ impl Storage for PostgresStorage {
                 last_announced_version: r.last_announced_version,
                 tags_enabled: r.tags_enabled,
                 short_delivery_enabled: r.short_delivery_enabled,
+                illustrations_enabled: r.illustrations_enabled,
             },
             None => crate::ChatSettings::default(),
         })
@@ -2482,6 +2487,97 @@ impl Storage for PostgresStorage {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn set_chat_illustrations_enabled(
+        &self,
+        chat_id: i64,
+        enabled: Option<bool>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, illustrations_enabled, changelog_enabled)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3, FALSE)
+             ON CONFLICT (chat_id) DO UPDATE SET illustrations_enabled = EXCLUDED.illustrations_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn try_claim_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+        cover_key: &str,
+        max_per_campaign: u32,
+        now_ms: u64,
+    ) -> Result<crate::IllustrationClaim> {
+        let now = to_i64(now_ms)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&campaign_id.0)
+            .execute(&mut *tx)
+            .await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM campaign_illustrations WHERE campaign_id = $1 AND slot_key = $2)",
+        )
+        .bind(&campaign_id.0)
+        .bind(slot_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists {
+            tx.commit().await?;
+            return Ok(crate::IllustrationClaim::AlreadyClaimed);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM campaign_illustrations WHERE campaign_id = $1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count >= i64::from(max_per_campaign) {
+            tx.commit().await?;
+            return Ok(crate::IllustrationClaim::CapReached);
+        }
+        sqlx::query(
+            "INSERT INTO campaign_illustrations (campaign_id, slot_key, cover_key, created_at_ms)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&campaign_id.0)
+        .bind(slot_key)
+        .bind(cover_key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(crate::IllustrationClaim::Inserted)
+    }
+
+    async fn release_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM campaign_illustrations WHERE campaign_id = $1 AND slot_key = $2")
+            .bind(&campaign_id.0)
+            .bind(slot_key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn count_campaign_illustrations(&self, campaign_id: &CampaignId) -> Result<u32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM campaign_illustrations WHERE campaign_id = $1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     async fn upsert_chat_member_tag(&self, rec: &ChatMemberTagRecord) -> Result<()> {
