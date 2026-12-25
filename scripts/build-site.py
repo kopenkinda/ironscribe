@@ -26,8 +26,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.16.0"
-RELEASE_DATE = "2026-12-25"
+VERSION = "0.17.0"
+RELEASE_DATE = "2026-12-26"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
 PERSON_ID = "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -82,7 +82,7 @@ CONTENT = {
             (
                 "stakes",
                 "Know the risk before you roll",
-                "You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists.",
+                "You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists. Freeform replies show stakes first; preset scene buttons roll instantly in one tap.",
             ),
             (
                 "fork",
@@ -251,7 +251,7 @@ CONTENT = {
             (
                 "stakes",
                 "Риск виден до броска",
-                "Сначала вы видите проверку, сложность DC и цену провала. Нажмите «Рискнуть», чтобы движок бросил кубик, или «Безопасно», если можно обойтись без броска.",
+                "Сначала вы видите проверку, сложность DC и цену провала. Нажмите «Рискнуть», чтобы движок бросил кубик, или «Безопасно», если можно обойтись без броска. Для свободных ответов бот сначала показывает ставки, а готовые кнопки сцены бросают кубик в одно нажатие.",
             ),
             (
                 "fork",
@@ -764,10 +764,13 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
 - Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
 - Compact single-card turn delivery (`/brief [on|off]`, `SHORT_DELIVERY_ENABLED=true` by default) caps prose length and visible character count, moves oversized roll math into one overflow reply, and stores public turn records in `turn_records` for paginated ephemeral or DM viewing with zero extra LLM calls.
+- Freeform replies show stakes before rolling, while preset scene buttons run instant 1-tap Rust CSPRNG checks with a compact roll card, including an urgent boss-telegraph dodge button.
+- After two consecutive turns in the same non-combat scene, the game moves the party forward with bridge narration; vote scenes, active multi-step scene tracks, and LLM outage fallbacks are exempt.
+- Outside Brutal tone, a single enemy hit cannot drop a full-HP hero straight to 0 HP (the hero stays at 1 HP); hero critical hits and boss phase-2 transitions cancel the enemy counter-attack for that turn.
 - Opt-in illustrated scenes (openings and milestones) via `/illustrations [on|off|default]` (chat-level switch, up to 4 reviewed covers per adventure; `default` falls back to `ILLUSTRATED_CHAT_IDS` in groups and stays off in DMs).
 - Privacy-safe `ironscribe_play_*` OpenMetrics aggregates track the play funnel, post budget, and photo outcomes without per-user data.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
-- Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
+- Telegram Group Privacy stays enabled; players act by replying directly to scenes in groups (or in DMs) and see stakes before rolling, or tap a preset scene button for an instant roll. Paused members never stall the turn.
 
 ### Non-goals in v{VERSION}
 

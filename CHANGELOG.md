@@ -4,6 +4,34 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-26
+
+### Для пользователей
+
+- Готовые кнопки под сценой теперь срабатывают одним нажатием. Бот сразу показывает короткое уведомление и компактную карточку броска без ожидания карточки ставок, а свободные ответы по-прежнему сначала показывают проверку и цену риска. Сами кнопки стали конкретнее и привязаны к сцене, а при объявленном ударе босса появляется кнопка «Уклониться от удара».
+- Обычные сцены без боя больше не зависают на одном месте дольше двух ходов подряд, после второго окна игра двигает отряд дальше (кроме голосований, многоэтапных сцен и временных сбоев ИИ-ведущего). Каждый ход с броском меняет состояние сцены или мира, герой с полным запасом здоровья не падает сразу до 0 HP от одного удара вне режима «Без пощады» (остается 1 HP), а критические попадания героев и переход босса во вторую фазу срывают ответный удар врага на этот ход.
+- Из коротких постов убраны лишние заголовки «Итог хода» и «Новая сцена» и повтор названий кнопок в подвале. Из текста вычищены английские метки состояний и ложные строки о нокауте, а на коротких вечерних ходах до 30 минут больше не выводится срок по московскому времени.
+
+### Added
+
+- `QuickCheckSpec` on `SceneAction` and `FreshLeadFact`, `QuickSceneActionOutcome`, `adaptive_quick_check`, shared `record_roll_side_effects`, and atomic zero-LLM `TurnCoordinator::execute_quick_scene_action` for preset scene buttons, sending an instant CSPRNG d20 roll with toast and a compact HTML roll card before `spawn_window_resolution` (#91).
+- Concrete scene-grounded 2-button pairs per `SceneKind` (<= 3 words / 26 chars) plus an urgent boss-telegraph dodge button ("Уклониться от удара") wired via `urgent_defense_action` (#91).
+- `CampaignProjection.scene_window_streak` (`#[serde(default)]`) tracking consecutive turns in the same non-combat scene (#90).
+- `apply_enemy_attack_to_hero_with_floor` so a single enemy hit cannot drop a full-HP hero straight to `0 HP` outside Brutal tone, leaving 1 HP with matching `EnemyAttacked.damage` (#90).
+- `sanitize_public_narration` stripping 17 English mechanic tags like (`Prone`) and enemy-specific false knockout phrasing while preserving multi-paragraph formatting and previously downed heroes (#90).
+- Premature captive-rescue guard in `crates/dnd-engine/src/dm_prompt.rs` (#90).
+
+### Changed
+
+- Freeform replies keep stakes-before-roll cards while preset scene buttons execute instant 1-tap Rust CSPRNG checks; no-roll auto-success is gated strictly on `action.no_risk == true`, risky actions lacking a quick check are rejected, aided users are re-read before the first roll, Aid is consumed only when advantage actually applies, telegraphed boss save DCs above 19 are preserved, and post-commit side-effect errors are logged without losing the roll card (#91).
+- Boss phase-2 transitions and critical hits stagger the enemy counter-attack for that turn ("{name}: ответный удар сорван натиском.") (#90).
+
+### Fixed
+
+- Non-combat anti-stall pacing triggers a forward non-vote transition with bridge narration after 2 consecutive windows in the same scene (skipping active `SceneTrack`, `Vote` scenes, and LLM outage fallbacks), caps the fail-forward clock strictly below `clock.max - 1`, and bans empty `state_changes` after rolled actions in Window 1 (#90).
+- Fail-closed projection enemy lookup in `published.rs`, callback query toast handling on all error paths, and a legacy `sa:s:` stale-card toast stub (#91).
+- Removed boilerplate "Итог хода" and "Новая сцена" headings from `TurnOutcome` and `LocationEntry` short posts, removed duplicated "Можно выбрать «...»" button labels from footers, and omitted MSK clock deadlines on short live-evening windows <= 30m (`SHORT_WINDOW_MS`) (#91).
+
 ## [0.16.0] - 2026-12-25
 
 ### Для пользователей

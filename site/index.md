@@ -2,7 +2,7 @@
 
 An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.
 
-Version 0.16.0, released 2026-12-25. Source repository at https://github.com/websanya/ironscribe.
+Version 0.17.0, released 2026-12-26. Source repository at https://github.com/websanya/ironscribe.
 
 ## Talk all you like. The bot waits.
 
@@ -10,7 +10,7 @@ Chat and plan as usual. When you're ready to act, reply to the DM's latest scene
 
 ## Know the risk before you roll
 
-You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists.
+You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists. Freeform replies show stakes first; preset scene buttons roll instantly in one tap.
 
 ## At a fork, the party votes
 
