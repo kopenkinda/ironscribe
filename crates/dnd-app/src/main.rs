@@ -1026,6 +1026,68 @@ impl Storage for InstrumentedStorage {
             self.inner.set_chat_tags_enabled(chat_id, enabled).await,
         )
     }
+    async fn set_chat_illustrations_enabled(
+        &self,
+        chat_id: i64,
+        enabled: Option<bool>,
+    ) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "set_chat_illustrations_enabled",
+            t0,
+            self.inner
+                .set_chat_illustrations_enabled(chat_id, enabled)
+                .await,
+        )
+    }
+    async fn try_claim_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+        cover_key: &str,
+        max_per_campaign: u32,
+        now_ms: u64,
+    ) -> dnd_storage::Result<dnd_storage::IllustrationClaim> {
+        let t0 = Instant::now();
+        self.observe(
+            "try_claim_campaign_illustration",
+            t0,
+            self.inner
+                .try_claim_campaign_illustration(
+                    campaign_id,
+                    slot_key,
+                    cover_key,
+                    max_per_campaign,
+                    now_ms,
+                )
+                .await,
+        )
+    }
+    async fn release_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+    ) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "release_campaign_illustration",
+            t0,
+            self.inner
+                .release_campaign_illustration(campaign_id, slot_key)
+                .await,
+        )
+    }
+    async fn count_campaign_illustrations(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> dnd_storage::Result<u32> {
+        let t0 = Instant::now();
+        self.observe(
+            "count_campaign_illustrations",
+            t0,
+            self.inner.count_campaign_illustrations(campaign_id).await,
+        )
+    }
     async fn upsert_chat_member_tag(&self, rec: &ChatMemberTagRecord) -> dnd_storage::Result<()> {
         let t0 = Instant::now();
         self.observe(

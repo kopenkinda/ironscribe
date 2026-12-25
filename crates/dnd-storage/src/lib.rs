@@ -129,6 +129,17 @@ pub struct ChatSettings {
     /// Whether compact v0.13.0 short delivery is enabled for this chat.
     #[serde(default = "default_true")]
     pub short_delivery_enabled: bool,
+    /// Per-chat illustration override (`None` falls back to `ILLUSTRATED_CHAT_IDS` in groups).
+    #[serde(default)]
+    pub illustrations_enabled: Option<bool>,
+}
+
+/// Result of attempting to reserve a durable campaign illustration slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IllustrationClaim {
+    Inserted,
+    AlreadyClaimed,
+    CapReached,
 }
 
 impl Default for ChatSettings {
@@ -139,6 +150,7 @@ impl Default for ChatSettings {
             last_announced_version: None,
             tags_enabled: false,
             short_delivery_enabled: true,
+            illustrations_enabled: None,
         }
     }
 }
@@ -540,6 +552,28 @@ pub trait Storage: Send + Sync {
     async fn get_chat_settings(&self, chat_id: i64) -> Result<ChatSettings>;
     async fn set_chat_cleanup_secs(&self, chat_id: i64, secs: u64) -> Result<()>;
     async fn set_chat_changelog_enabled(&self, chat_id: i64, enabled: bool) -> Result<()>;
+    async fn set_chat_illustrations_enabled(
+        &self,
+        chat_id: i64,
+        enabled: Option<bool>,
+    ) -> Result<()>;
+    /// Atomically claim a durable per-campaign illustration slot (`<= max_per_campaign`).
+    /// Re-claiming an existing `slot_key` is idempotent (`AlreadyClaimed`).
+    async fn try_claim_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+        cover_key: &str,
+        max_per_campaign: u32,
+        now_ms: u64,
+    ) -> Result<IllustrationClaim>;
+    /// Release a previously claimed illustration slot after a hard API error.
+    async fn release_campaign_illustration(
+        &self,
+        campaign_id: &CampaignId,
+        slot_key: &str,
+    ) -> Result<()>;
+    async fn count_campaign_illustrations(&self, campaign_id: &CampaignId) -> Result<u32>;
     async fn set_campaign_thread_id(&self, id: &CampaignId, thread_id: Option<i32>) -> Result<()>;
     async fn set_chat_changelog_thread(&self, chat_id: i64, thread_id: Option<i32>) -> Result<()>;
     async fn list_chats_needing_changelog(

@@ -146,6 +146,8 @@ mod commands {
         Refund(String),
         #[command(description = "короткая подача постов (/brief on|off)")]
         Brief(String),
+        #[command(description = "иллюстрации для чата (/illustrations on|off|default)")]
+        Illustrations(String),
     }
 }
 
@@ -562,6 +564,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Byok(_) => CommandLabel::Byok,
         Command::Refund(_) => CommandLabel::Refund,
         Command::Brief(_) => CommandLabel::Brief,
+        Command::Illustrations(_) => CommandLabel::Illustrations,
     }
 }
 
@@ -1258,6 +1261,97 @@ async fn cmd_info_and_settings(
                 "Короткая подача постов включена."
             } else {
                 "Короткая подача постов выключена, вернется подробный формат."
+            };
+            let sent = send_plain(bot, &ctx.metrics, target, reply).await?;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+            cmd_guard.mark_ok();
+        }
+        Command::Illustrations(arg) => {
+            let trimmed = arg.trim().to_lowercase();
+            if trimmed.is_empty() {
+                let settings =
+                    try_or_report!(storage.get_chat_settings(chat_id).await, bot, target, ctx);
+                let enabled = match settings.illustrations_enabled {
+                    Some(v) => v,
+                    None => !is_private && ctx.illustrations.chats.contains(&chat_id),
+                };
+                let state = if enabled {
+                    "включены"
+                } else {
+                    "выключены"
+                };
+                let source = if settings.illustrations_enabled.is_some() {
+                    "задано для чата"
+                } else {
+                    "по умолчанию"
+                };
+                let short_delivery_off =
+                    !ctx.short_delivery_enabled || !settings.short_delivery_enabled;
+                let text = format!(
+                    "Иллюстрации сейчас {state} ({source}, до 4 на приключение). Управление командой /illustrations on, off или default.{}",
+                    if short_delivery_off {
+                        " Сейчас короткая подача выключена, поэтому обложки не показываются (/brief on)."
+                    } else {
+                        ""
+                    }
+                );
+                let sent = send_plain(bot, &ctx.metrics, target, &text).await?;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            if !is_private && !is_chat_admin(bot, &ctx.metrics, env.msg, env.from_id).await {
+                let sent = send_plain(
+                    bot,
+                    &ctx.metrics,
+                    target,
+                    "Переключать иллюстрации в группе может только администратор чата.",
+                )
+                .await?;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            let setting = match trimmed.as_str() {
+                "on" | "вкл" | "1" | "true" => Some(true),
+                "off" | "выкл" | "0" | "false" => Some(false),
+                "default" | "reset" | "сброс" => None,
+                _ => {
+                    let sent = send_plain(
+                        bot,
+                        &ctx.metrics,
+                        target,
+                        "Укажите /illustrations on, /illustrations off или /illustrations default.",
+                    )
+                    .await?;
+                    schedule_error_cleanup(bot, ctx, chat, sent.id).await;
+                    cmd_guard.mark_ok();
+                    return Ok(());
+                }
+            };
+            try_or_report!(
+                storage
+                    .set_chat_illustrations_enabled(chat_id, setting)
+                    .await,
+                bot,
+                target,
+                ctx
+            );
+            let reply = match setting {
+                Some(true) => {
+                    let short_delivery_on = ctx.short_delivery_enabled
+                        && storage
+                            .get_chat_settings(chat_id)
+                            .await
+                            .is_ok_and(|s| s.short_delivery_enabled);
+                    if short_delivery_on {
+                        "Иллюстрации для этого чата включены (до 4 на приключение)."
+                    } else {
+                        "Иллюстрации для этого чата включены (до 4 на приключение). Для показа включите короткую подачу командой /brief on."
+                    }
+                }
+                Some(false) => "Иллюстрации для этого чата выключены.",
+                None => "Иллюстрации переведены на настройку по умолчанию.",
             };
             let sent = send_plain(bot, &ctx.metrics, target, reply).await?;
             schedule_service_cleanup(bot, ctx, chat, sent.id).await;
@@ -2236,7 +2330,10 @@ async fn handle_command_inner(
         | Command::ChangelogStatus
         | Command::ChangelogPost
         | Command::Cleanup(_)
-        | Command::Brief(_) => Box::pin(cmd_info_and_settings(&env, cmd, &mut cmd_guard)).await,
+        | Command::Brief(_)
+        | Command::Illustrations(_) => {
+            Box::pin(cmd_info_and_settings(&env, cmd, &mut cmd_guard)).await
+        }
         Command::NewOneshot(raw_arg) => {
             Box::pin(cmd_new_oneshot(&env, raw_arg, &mut cmd_guard)).await
         }

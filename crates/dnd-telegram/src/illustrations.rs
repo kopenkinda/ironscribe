@@ -18,12 +18,14 @@ use crate::short_post::RenderedShortPost;
 use crate::{TgBot, observe_tg};
 
 const COVER_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CAMPAIGN_ILLUSTRATIONS: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CoverOutcome {
     Applied,
     Timeout,
     ApiError,
+    NetworkError,
 }
 
 impl CoverOutcome {
@@ -32,8 +34,17 @@ impl CoverOutcome {
             Self::Applied => "applied",
             Self::Timeout => "timeout",
             Self::ApiError => "api_error",
+            Self::NetworkError => "network_error",
         }
     }
+}
+
+const fn should_release_slot(
+    claim: dnd_storage::IllustrationClaim,
+    outcome: Option<CoverOutcome>,
+) -> bool {
+    matches!(claim, dnd_storage::IllustrationClaim::Inserted)
+        && matches!(outcome, None | Some(CoverOutcome::ApiError))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -41,9 +52,65 @@ enum Cover {
     HarborTavern,
     FantasyRoad,
     StoneArch,
+    AtticSanctum,
+    ChapterThreshold,
 }
 
 impl Cover {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::HarborTavern => "harbor-tavern-v1",
+            Self::FantasyRoad => "fantasy-road-v1",
+            Self::StoneArch => "stone-arch-fork-v1",
+            Self::AtticSanctum => "attic-sanctum-v1",
+            Self::ChapterThreshold => "chapter-threshold-v1",
+        }
+    }
+
+    pub(crate) fn for_boss_entry(public_intro: &str) -> Self {
+        let intro = public_intro.to_lowercase().replace('\u{0451}', "е");
+        let has_attic_word = intro
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                word.starts_with("чердак")
+                    || word.starts_with("чердач")
+                    || matches!(
+                        word,
+                        "крыша"
+                            | "крыши"
+                            | "крыше"
+                            | "крышу"
+                            | "крышей"
+                            | "крышею"
+                            | "крыш"
+                            | "крышам"
+                            | "крышами"
+                            | "крышах"
+                    )
+                    || word.starts_with("стропил")
+                    || matches!(
+                        word,
+                        "балка"
+                            | "балки"
+                            | "балке"
+                            | "балку"
+                            | "балкой"
+                            | "балкою"
+                            | "балок"
+                            | "балкам"
+                            | "балками"
+                            | "балках"
+                    )
+                    || word.starts_with("мансард")
+            });
+        if has_attic_word {
+            Self::AtticSanctum
+        } else {
+            Self::ChapterThreshold
+        }
+    }
+
     // Only the reviewed, observable introduction reaches the selector.
     fn for_opening(public_intro: &str) -> Self {
         let intro = public_intro.to_lowercase();
@@ -217,6 +284,14 @@ impl Cover {
                 "stone-arch-fork-v1.jpg",
                 include_bytes!("../assets/illustrations/stone-arch-fork-v1.jpg"),
             ),
+            Self::AtticSanctum => (
+                "attic-sanctum-v1.jpg",
+                include_bytes!("../assets/illustrations/attic-sanctum-v1.jpg"),
+            ),
+            Self::ChapterThreshold => (
+                "chapter-threshold-v1.jpg",
+                include_bytes!("../assets/illustrations/chapter-threshold-v1.jpg"),
+            ),
         };
         InputFile::memory(bytes).file_name(name)
     }
@@ -277,7 +352,29 @@ impl IllustrationCatalog {
                 }
                 CoverOutcome::Applied
             }
-            Ok(Err(_)) => CoverOutcome::ApiError,
+            Ok(Err(RequestError::Api(_))) => CoverOutcome::ApiError,
+            Ok(Err(_)) => CoverOutcome::NetworkError,
+        }
+    }
+}
+
+/// Effective illustration setting for a chat: explicit DB override applies to
+/// both groups and private chats; `None` falls back to the legacy
+/// `ILLUSTRATED_CHAT_IDS` allowlist in groups only. A storage error fails
+/// closed so an explicit `off` is never bypassed.
+pub(crate) async fn chat_illustrations_enabled(
+    ctx: &BotContext,
+    chat_id: i64,
+    is_private: bool,
+) -> bool {
+    match ctx.coordinator.storage.get_chat_settings(chat_id).await {
+        Ok(settings) => match settings.illustrations_enabled {
+            Some(enabled) => enabled,
+            None => !is_private && ctx.illustrations.chats.contains(&chat_id),
+        },
+        Err(err) => {
+            tracing::warn!(error = %err, chat_id, "failed to load chat illustration setting");
+            false
         }
     }
 }
@@ -291,12 +388,13 @@ pub(crate) async fn decorate_opening(
     public_intro: &str,
     window: &dnd_domain::window::ActionWindow,
 ) {
-    if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
+    if !chat_illustrations_enabled(ctx, sent.chat.id.0, sent.chat.is_private()).await {
         return;
     }
     let Some(caption) = post.opening_caption() else {
         return;
     };
+    let slot_key = format!("opening:{}", window.id.0);
     decorate_for_window(
         ctx,
         bot,
@@ -305,9 +403,29 @@ pub(crate) async fn decorate_opening(
         keyboard,
         Cover::for_opening(public_intro),
         window,
+        &slot_key,
         None,
     )
     .await;
+}
+
+fn scene_entry_cover(resolution: &WindowResolution) -> Option<(Cover, bool)> {
+    if resolution.next_scene_kind == Some(dnd_domain::scenario::SceneKind::BossFinale)
+        && let Some(intro) = resolution
+            .next_scene_intro
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        return Some((Cover::for_boss_entry(intro), true));
+    }
+    if resolution.advanced_to_act.is_some() {
+        return Some((Cover::ChapterThreshold, true));
+    }
+    resolution
+        .next_scene_intro
+        .as_deref()
+        .and_then(Cover::for_scene_intro)
+        .map(|cover| (cover, false))
 }
 
 pub(crate) async fn decorate_scene_entry(
@@ -318,22 +436,27 @@ pub(crate) async fn decorate_scene_entry(
     keyboard: InlineKeyboardMarkup,
     resolution: &WindowResolution,
 ) {
-    if !ctx.illustrations.chats.contains(&sent.chat.id.0) || resolution.is_campaign_finished {
+    if resolution.is_campaign_finished {
         return;
     }
-    let Some(caption) = post.scene_caption() else {
-        return;
-    };
-    let Some(cover) = resolution
-        .next_scene_intro
-        .as_deref()
-        .and_then(Cover::for_scene_intro)
-    else {
-        return;
-    };
     let Some(next) = &resolution.next_window else {
         return;
     };
+    let Some((cover, is_milestone)) = scene_entry_cover(resolution) else {
+        return;
+    };
+    let caption = if is_milestone {
+        post.milestone_caption()
+    } else {
+        post.scene_caption()
+    };
+    let Some(caption) = caption else {
+        return;
+    };
+    if !chat_illustrations_enabled(ctx, sent.chat.id.0, sent.chat.is_private()).await {
+        return;
+    }
+    let slot_key = format!("window:{}", next.id.0);
     decorate_for_window(
         ctx,
         bot,
@@ -342,12 +465,13 @@ pub(crate) async fn decorate_scene_entry(
         keyboard,
         cover,
         next,
+        &slot_key,
         resolution.turn_record_id.as_deref(),
     )
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn decorate_for_window(
     ctx: &BotContext,
     bot: &TgBot,
@@ -356,6 +480,7 @@ async fn decorate_for_window(
     keyboard: InlineKeyboardMarkup,
     cover: Cover,
     window: &dnd_domain::window::ActionWindow,
+    slot_key: &str,
     turn_record_id: Option<&str>,
 ) {
     let Ok(active) = ctx
@@ -373,8 +498,55 @@ async fn decorate_for_window(
     {
         return;
     }
+    if ctx.bot_id().is_none() {
+        return;
+    }
+    let claimed = ctx
+        .coordinator
+        .storage
+        .try_claim_campaign_illustration(
+            &window.campaign_id,
+            slot_key,
+            cover.key(),
+            MAX_CAMPAIGN_ILLUSTRATIONS,
+            crate::bot::now_ms(),
+        )
+        .await;
+    let claim = match claimed {
+        Ok(
+            claim @ (dnd_storage::IllustrationClaim::Inserted
+            | dnd_storage::IllustrationClaim::AlreadyClaimed),
+        ) => claim,
+        Ok(dnd_storage::IllustrationClaim::CapReached) => {
+            tracing::debug!(
+                campaign_id = %window.campaign_id.0,
+                "campaign illustration cap reached; keeping text post"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to claim campaign illustration slot");
+            return;
+        }
+    };
     let outcome = decorate(ctx, bot, sent, caption, keyboard, cover).await;
-    if !matches!(outcome, Some(CoverOutcome::Applied | CoverOutcome::Timeout)) {
+    if should_release_slot(claim, outcome)
+        && let Err(err) = ctx
+            .coordinator
+            .storage
+            .release_campaign_illustration(&window.campaign_id, slot_key)
+            .await
+    {
+        tracing::warn!(
+            error = %err,
+            campaign_id = %window.campaign_id.0,
+            "failed to release campaign illustration slot"
+        );
+    }
+    if !matches!(
+        outcome,
+        Some(CoverOutcome::Applied | CoverOutcome::Timeout | CoverOutcome::NetworkError)
+    ) {
         return;
     }
     let Ok(active) = ctx
@@ -421,9 +593,6 @@ async fn decorate(
     keyboard: InlineKeyboardMarkup,
     cover: Cover,
 ) -> Option<CoverOutcome> {
-    if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
-        return None;
-    }
     let bot_id = ctx.bot_id()?;
     let outcome = ctx
         .illustrations
@@ -594,22 +763,244 @@ mod tests {
         assert!(requests[2].as_str().unwrap().starts_with("attach://"));
     }
 
+    fn jpeg_dimensions(bytes: &[u8]) -> Option<(u16, u16)> {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x00 || marker == 0xFF {
+                i += 1;
+                continue;
+            }
+            let len = usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+            if matches!(marker, 0xC0 | 0xC2) && i + 9 <= bytes.len() {
+                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+                return Some((w, h));
+            }
+            if len < 2 {
+                break;
+            }
+            i += 2 + len;
+        }
+        None
+    }
+
     #[test]
     fn embedded_jpegs_use_jpeg_markers_and_stay_under_the_size_budget() {
-        let harbor: &[u8] = include_bytes!("../assets/illustrations/harbor-tavern-v1.jpg");
-        let fantasy: &[u8] = include_bytes!("../assets/illustrations/fantasy-road-v1.jpg");
-        let stone: &[u8] = include_bytes!("../assets/illustrations/stone-arch-fork-v1.jpg");
-        for bytes in [harbor, fantasy, stone] {
-            assert!(bytes.starts_with(&[0xFF, 0xD8]));
-            assert!(bytes.ends_with(&[0xFF, 0xD9]));
-            assert!(bytes.len() < 500_000);
-            assert!(!bytes.windows(6).any(|w| w == b"Exif\0\0"));
+        let assets: [(&str, &[u8]); 5] = [
+            (
+                "harbor-tavern-v1.jpg",
+                include_bytes!("../assets/illustrations/harbor-tavern-v1.jpg"),
+            ),
+            (
+                "fantasy-road-v1.jpg",
+                include_bytes!("../assets/illustrations/fantasy-road-v1.jpg"),
+            ),
+            (
+                "stone-arch-fork-v1.jpg",
+                include_bytes!("../assets/illustrations/stone-arch-fork-v1.jpg"),
+            ),
+            (
+                "attic-sanctum-v1.jpg",
+                include_bytes!("../assets/illustrations/attic-sanctum-v1.jpg"),
+            ),
+            (
+                "chapter-threshold-v1.jpg",
+                include_bytes!("../assets/illustrations/chapter-threshold-v1.jpg"),
+            ),
+        ];
+        for (name, bytes) in assets {
+            assert!(bytes.starts_with(&[0xFF, 0xD8]), "{name}");
+            assert!(bytes.ends_with(&[0xFF, 0xD9]), "{name}");
+            assert_eq!(jpeg_dimensions(bytes), Some((1536, 1024)), "{name}");
+            assert!(bytes.len() < 500_000, "{name}: {}", bytes.len());
+            assert!(!bytes.windows(6).any(|w| w == b"Exif\0\0"), "{name}");
             assert!(
                 !bytes
                     .windows(b"http://ns.adobe.com/xap".len())
-                    .any(|w| w == b"http://ns.adobe.com/xap")
+                    .any(|w| w == b"http://ns.adobe.com/xap"),
+                "{name}"
             );
-            assert!(!bytes.windows(4).any(|w| w == b"jumb"));
+            assert!(!bytes.windows(4).any(|w| w == b"jumb"), "{name}");
         }
+    }
+
+    #[test]
+    fn boss_entry_cover_selects_attic_only_from_public_intro() {
+        assert_eq!(
+            Cover::for_boss_entry("Вы поднимаетесь на чердак. Сквозь крышу пробивается свет."),
+            Cover::AtticSanctum
+        );
+        assert_eq!(
+            Cover::for_boss_entry("Древняя каменная башня открывает ворота."),
+            Cover::ChapterThreshold
+        );
+        assert_eq!(
+            Cover::for_boss_entry("На балконе вас ждет засада."),
+            Cover::ChapterThreshold
+        );
+        assert_eq!(
+            Cover::for_boss_entry("Крышка саркофага со скрежетом сдвигается."),
+            Cover::ChapterThreshold
+        );
+    }
+
+    fn test_resolution(
+        advanced_to_act: Option<u8>,
+        next_scene_kind: Option<dnd_domain::scenario::SceneKind>,
+        next_scene_intro: Option<&str>,
+    ) -> WindowResolution {
+        let mut resolution: WindowResolution = serde_json::from_value(json!({
+            "window_id": "window-1",
+            "campaign_id": "campaign-1",
+            "narration": "Нарратив.",
+            "roll_summaries": [],
+            "next_scene_id": "scene-1",
+            "next_window": null,
+            "is_campaign_finished": false,
+            "state_changes": [],
+            "next_scene_intro": next_scene_intro,
+            "turn_record_id": null,
+            "summary": null,
+        }))
+        .unwrap();
+        resolution.advanced_to_act = advanced_to_act;
+        resolution.next_scene_kind = next_scene_kind;
+        resolution
+    }
+
+    #[test]
+    fn scene_entry_cover_selects_only_milestones_and_matching_scenes() {
+        let chapter = test_resolution(Some(2), None, None);
+        assert_eq!(
+            scene_entry_cover(&chapter),
+            Some((Cover::ChapterThreshold, true))
+        );
+
+        let attic = test_resolution(
+            None,
+            Some(dnd_domain::scenario::SceneKind::BossFinale),
+            Some("Вы поднимаетесь на чердак. Балки скрипят."),
+        );
+        assert_eq!(scene_entry_cover(&attic), Some((Cover::AtticSanctum, true)));
+
+        let boss_chapter = test_resolution(
+            Some(2),
+            Some(dnd_domain::scenario::SceneKind::BossFinale),
+            Some("Вы поднимаетесь на чердак."),
+        );
+        assert_eq!(
+            scene_entry_cover(&boss_chapter),
+            Some((Cover::AtticSanctum, true))
+        );
+
+        let gate = test_resolution(
+            None,
+            Some(dnd_domain::scenario::SceneKind::BossFinale),
+            Some("Каменные врата зала открываются."),
+        );
+        assert_eq!(
+            scene_entry_cover(&gate),
+            Some((Cover::ChapterThreshold, true))
+        );
+
+        let combat_round = test_resolution(
+            None,
+            Some(dnd_domain::scenario::SceneKind::BossFinale),
+            None,
+        );
+        assert_eq!(scene_entry_cover(&combat_round), None);
+
+        let ordinary = test_resolution(None, None, Some("Вы стоите на площади."));
+        assert_eq!(scene_entry_cover(&ordinary), None);
+
+        let arch = test_resolution(
+            None,
+            None,
+            Some("Под каменной аркой развилка. Внизу темный ход, справа мост."),
+        );
+        assert_eq!(scene_entry_cover(&arch), Some((Cover::StoneArch, false)));
+    }
+
+    #[test]
+    fn should_release_slot_only_on_api_error_or_missing_bot() {
+        use dnd_storage::IllustrationClaim;
+        assert!(should_release_slot(
+            IllustrationClaim::Inserted,
+            Some(CoverOutcome::ApiError)
+        ));
+        assert!(should_release_slot(IllustrationClaim::Inserted, None));
+        assert!(!should_release_slot(
+            IllustrationClaim::AlreadyClaimed,
+            Some(CoverOutcome::ApiError)
+        ));
+        assert!(!should_release_slot(
+            IllustrationClaim::Inserted,
+            Some(CoverOutcome::NetworkError)
+        ));
+        assert!(!should_release_slot(
+            IllustrationClaim::Inserted,
+            Some(CoverOutcome::Timeout)
+        ));
+        assert!(!should_release_slot(
+            IllustrationClaim::Inserted,
+            Some(CoverOutcome::Applied)
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_illustrations_opt_in_overrides_env_allowlist_and_private_default() {
+        use dnd_storage::Storage as _;
+
+        let storage = std::sync::Arc::new(
+            dnd_storage::sqlite::SqliteStorage::new("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        storage.migrate().await.unwrap();
+        let llm = std::sync::Arc::new(dnd_ai::mock::MockLlmProvider::new(Vec::new()));
+        let coordinator = std::sync::Arc::new(dnd_engine::coordinator::TurnCoordinator::new(
+            storage.clone(),
+            llm,
+            "mock".into(),
+            dnd_domain::scenario::starter_oneshot_ashen_dawn(),
+        ));
+        let metrics = std::sync::Arc::new(dnd_telemetry::Metrics::new("0.16.0", "sqlite"));
+        let ctx = BotContext::new(coordinator, metrics).with_illustrated_chats(vec![-1001]);
+
+        assert!(chat_illustrations_enabled(&ctx, -1001, false).await);
+        assert!(!chat_illustrations_enabled(&ctx, -1002, false).await);
+        assert!(!chat_illustrations_enabled(&ctx, 777, true).await);
+
+        storage
+            .set_chat_illustrations_enabled(-1001, Some(false))
+            .await
+            .unwrap();
+        assert!(!chat_illustrations_enabled(&ctx, -1001, false).await);
+
+        storage
+            .set_chat_illustrations_enabled(-1002, Some(true))
+            .await
+            .unwrap();
+        assert!(chat_illustrations_enabled(&ctx, -1002, false).await);
+
+        storage
+            .set_chat_illustrations_enabled(777, Some(true))
+            .await
+            .unwrap();
+        assert!(chat_illustrations_enabled(&ctx, 777, true).await);
+
+        storage
+            .set_chat_illustrations_enabled(-1001, None)
+            .await
+            .unwrap();
+        assert!(chat_illustrations_enabled(&ctx, -1001, false).await);
     }
 }

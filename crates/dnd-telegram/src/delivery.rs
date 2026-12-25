@@ -102,18 +102,16 @@ async fn send_short_start(
     )
     .await?;
     record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id).await;
-    if !is_private {
-        crate::illustrations::decorate_opening(
-            ctx,
-            bot,
-            &sent,
-            &post,
-            combined_keyboard,
-            &player_intro,
-            window,
-        )
-        .await;
-    }
+    crate::illustrations::decorate_opening(
+        ctx,
+        bot,
+        &sent,
+        &post,
+        combined_keyboard,
+        &player_intro,
+        window,
+    )
+    .await;
     Ok(())
 }
 
@@ -624,10 +622,7 @@ pub(crate) async fn send_short_resolution_parts(
         if let Some(next) = res.next_window.as_ref() {
             record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
         }
-        if first_part_recorded
-            && !is_private
-            && let Some(keyboard) = kb
-        {
+        if first_part_recorded && let Some(keyboard) = kb {
             sent_main = Some(sent);
             kb_for_cover = Some(keyboard);
         }

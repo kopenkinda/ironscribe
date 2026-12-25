@@ -142,6 +142,18 @@ impl RenderedShortPost {
         .flatten()
     }
 
+    pub(crate) fn milestone_caption(&self) -> Option<&str> {
+        matches!(
+            self.kind,
+            ShortPostKind::LocationEntry
+                | ShortPostKind::Vote
+                | ShortPostKind::Twist
+                | ShortPostKind::UrgentCombat
+        )
+        .then(|| self.photo_caption())
+        .flatten()
+    }
+
     fn photo_caption(&self) -> Option<&str> {
         (self.prose_words <= self.kind.prose_word_budget()
             && self.visible_chars <= self.kind.visible_char_budget()
