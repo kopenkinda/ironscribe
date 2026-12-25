@@ -176,7 +176,7 @@ fn scene_transition_fact(intro: &str, kind: PrimaryPostKind) -> Option<String> {
     Some(parts.join(" "))
 }
 
-const ENGLISH_MECHANIC_TAGS: [&str; 14] = [
+const ENGLISH_MECHANIC_TAGS: [&str; 17] = [
     "prone",
     "unconscious",
     "stunned",
@@ -189,6 +189,9 @@ const ENGLISH_MECHANIC_TAGS: [&str; 14] = [
     "paralyzed",
     "incapacitated",
     "invisible",
+    "deafened",
+    "petrified",
+    "exhaustion",
     "advantage",
     "disadvantage",
 ];
@@ -334,9 +337,13 @@ pub fn sanitize_public_narration(
             "отбрасывая врага без сознания",
             "сбивая врага с равновесия",
         );
-        result = replace_phrase_ci(&result, "падает без сознания", "тяжело отшатывается");
-        result = replace_phrase_ci(&result, "без сознания", "теряя равновесие");
-        result = replace_phrase_ci(&result, "замертво", "тяжело пошатнувшись");
+        result = replace_phrase_ci(&result, "враг без сознания", "враг теряет равновесие");
+        result = replace_phrase_ci(
+            &result,
+            "враг падает без сознания",
+            "враг тяжело отшатывается",
+        );
+        result = replace_phrase_ci(&result, "враг падает замертво", "враг тяжело пошатнулся");
     }
     normalize_ru_summary(&collapse_and_fix_spacing(&result))
 }
@@ -1612,5 +1619,14 @@ mod tests {
             sanitize_public_narration(knocked, true, false, true)
                 .contains("отбрасывая врага без сознания")
         );
+
+        let prior_downed = "Джейд лежит без сознания на полу.\n\nВторой абзац (`Stunned`) цел.";
+        let preserved = sanitize_public_narration(prior_downed, true, false, false);
+        assert!(
+            preserved.contains("Джейд лежит без сознания"),
+            "{preserved}"
+        );
+        assert!(preserved.contains("\n\nВторой абзац цел."), "{preserved}");
+        assert!(!preserved.to_lowercase().contains("stunned"), "{preserved}");
     }
 }

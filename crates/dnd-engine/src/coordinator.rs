@@ -3314,8 +3314,13 @@ impl TurnCoordinator {
             .load_or_init_projection(campaign_id, &scenario, &window.scene_id)
             .await?;
         let mut delivered_secrets: Vec<crate::v012::SecretStub> = Vec::new();
+        let had_living_enemies_at_window_start = projection
+            .active_enemies
+            .iter()
+            .any(dnd_domain::scenario::CombatEnemy::is_alive);
+        let mut used_fallback = false;
         let (
-            narration,
+            mut narration,
             mut next_scene,
             mut entries,
             finale_finished,
@@ -3379,6 +3384,7 @@ impl TurnCoordinator {
                                 roll_summaries.join("\n• ")
                             )
                         };
+                        used_fallback = true;
                         (
                             fallback_narration,
                             None,
@@ -3499,14 +3505,24 @@ impl TurnCoordinator {
             }
         }
 
-        // Anti-stall and no-empty-turn guards on Action windows (#Slice 1B).
-        if window.kind == WindowKind::Action && has_recorded_action && !finale_finished {
+        // Anti-stall and no-empty-turn guards on Action windows (skipped on LLM outage fallback).
+        if window.kind == WindowKind::Action
+            && has_recorded_action
+            && !finale_finished
+            && !used_fallback
+        {
             let current_scene = scenario.scenes.get(&SceneId(window.scene_id.clone()));
             let has_living_enemies = projection
                 .active_enemies
                 .iter()
                 .any(dnd_domain::scenario::CombatEnemy::is_alive);
+            let track_unfinished = projection
+                .active_track
+                .as_ref()
+                .is_some_and(|t| t.current < t.max);
             let is_non_combat_progress_scene = !has_living_enemies
+                && !had_living_enemies_at_window_start
+                && !track_unfinished
                 && !current_is_finale
                 && current_scene.is_some_and(|n| {
                     !matches!(
@@ -3524,7 +3540,7 @@ impl TurnCoordinator {
                     }
                 )
             });
-            let any_roll_succeeded = window.slots.values().any(|s| match s {
+            let any_real_roll_succeeded = window.slots.values().any(|s| match s {
                 PlayerSlotState::ActionRecorded {
                     locked_roll: Some(roll),
                     stakes: Some(st),
@@ -3532,20 +3548,26 @@ impl TurnCoordinator {
                 } => st
                     .dc
                     .is_some_and(|dc| classify_roll_outcome(roll, dc).is_success()),
-                PlayerSlotState::ActionRecorded {
-                    confirmed: true,
-                    stakes: Some(st),
-                    ..
-                } => st.chosen_branch == StakesChoice::SafeFallback || !st.requires_roll(),
                 _ => false,
             });
+            let any_action_succeeded = any_real_roll_succeeded
+                || (!any_rolled_slot
+                    && window.slots.values().any(|s| match s {
+                        PlayerSlotState::ActionRecorded {
+                            confirmed: true,
+                            stakes: Some(st),
+                            ..
+                        } => st.chosen_branch == StakesChoice::SafeFallback || !st.requires_roll(),
+                        _ => false,
+                    }));
             let already_ticked = pending_events
                 .iter()
                 .any(|e| matches!(e, GameEvent::ClockAdvanced { .. }));
             let next_unrevealed_clue = || -> Option<String> {
                 let node = current_scene?;
                 node.clues.iter().find_map(|clue| {
-                    let needle = clue.trim().to_lowercase();
+                    let normalized = crate::storyteller::normalize_ru_summary(clue);
+                    let needle = normalized.to_lowercase();
                     if needle.is_empty() {
                         return None;
                     }
@@ -3557,67 +3579,87 @@ impl TurnCoordinator {
                     let seen_now = entries
                         .iter()
                         .any(|e| e.text.to_lowercase().contains(&needle));
-                    (!seen_prev && !seen_now).then(|| clue.clone())
+                    (!seen_prev && !seen_now).then_some(normalized)
                 })
             };
+            let forward_non_vote_edge = current_scene.and_then(|node| {
+                if node.edges.iter().any(|e| e.requires_vote) {
+                    return None;
+                }
+                node.edges.iter().find(|e| e.to.0 != window.scene_id)
+            });
 
             if is_non_combat_progress_scene
                 && next_scene.is_none()
                 && projection.scene_window_streak >= 1
-                && let Some(edge) =
-                    current_scene.and_then(|node| node.edges.iter().find(|e| !e.requires_vote))
+                && let Some(edge) = forward_non_vote_edge
             {
                 next_scene = Some(edge.to.0.clone());
-                if !any_roll_succeeded {
-                    if !already_ticked
-                        && let Ok(Some((clock, current))) =
-                            self.current_clock_state(campaign_id, &scenario).await
-                        && current < clock.max.saturating_sub(1)
-                    {
-                        let next_val = current.saturating_add(1);
-                        pending_events.push(GameEvent::ClockAdvanced {
-                            campaign_id: campaign_id.clone(),
-                            clock_name: clock.name.clone(),
-                            new_value: next_val,
-                            max_value: clock.max,
-                            reason: "Вынужденный прорыв под давлением времени".to_owned(),
-                        });
-                        state_changes.push(format!(
-                            "{}: {current} -> {next_val}/{}",
-                            dnd_domain::scenario::format_clock_label(&clock.name),
-                            clock.max
+                let bridge = if any_action_succeeded {
+                    if state_changes.is_empty() {
+                        let line = next_unrevealed_clue().map_or_else(
+                            || "Отряд находит зацепку и продвигается дальше.".to_owned(),
+                            |clue| format!("Найдена зацепка ({clue})."),
+                        );
+                        state_changes.push(line.clone());
+                        entries.push(EpistemicEntry::new(
+                            Uuid::new_v4().to_string(),
+                            campaign_id.clone(),
+                            EpistemicStatus::ObservedFact,
+                            line,
+                            campaign.turn,
                         ));
                     }
-                    let line =
-                        "Вынужденный прорыв, отряд продвигается дальше под давлением обстоятельств"
-                            .to_owned();
-                    state_changes.push(line.clone());
+                    "Путь открывается, отряд движется дальше."
+                } else {
+                    if !already_ticked {
+                        match self.current_clock_state(campaign_id, &scenario).await {
+                            Ok(Some((clock, current))) if current < clock.max.saturating_sub(1) => {
+                                let next_val = current.saturating_add(1);
+                                pending_events.push(GameEvent::ClockAdvanced {
+                                    campaign_id: campaign_id.clone(),
+                                    clock_name: clock.name.clone(),
+                                    new_value: next_val,
+                                    max_value: clock.max,
+                                    reason: "Вынужденный прорыв под давлением времени".to_owned(),
+                                });
+                                state_changes.push(format!(
+                                    "{}: {current} -> {next_val}/{}",
+                                    dnd_domain::scenario::format_clock_label(&clock.name),
+                                    clock.max
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    campaign_id = %campaign_id.0,
+                                    error = %err,
+                                    "failed to read front clock for anti-stall guard"
+                                );
+                            }
+                        }
+                    }
+                    "Отряд вырывается вперед под давлением обстоятельств."
+                };
+                if !narration.trim().is_empty() {
+                    narration.push_str("\n\n");
+                }
+                narration.push_str(bridge);
+                if !any_action_succeeded {
+                    state_changes.push(bridge.to_owned());
                     entries.push(EpistemicEntry::new(
                         Uuid::new_v4().to_string(),
                         campaign_id.clone(),
                         EpistemicStatus::ObservedFact,
-                        line,
-                        campaign.turn,
-                    ));
-                } else if state_changes.is_empty() {
-                    let line = next_unrevealed_clue().map_or_else(
-                        || "Отряд находит зацепку и продвигается дальше".to_owned(),
-                        |clue| format!("Найдена зацепка, {clue}"),
-                    );
-                    state_changes.push(line.clone());
-                    entries.push(EpistemicEntry::new(
-                        Uuid::new_v4().to_string(),
-                        campaign_id.clone(),
-                        EpistemicStatus::ObservedFact,
-                        line,
+                        bridge.to_owned(),
                         campaign.turn,
                     ));
                 }
             } else if any_rolled_slot && next_scene.is_none() && state_changes.is_empty() {
-                if any_roll_succeeded {
+                if any_real_roll_succeeded {
                     let line = next_unrevealed_clue().map_or_else(
-                        || "Действие открывает новую деталь обстановки".to_owned(),
-                        |clue| format!("Найдена зацепка, {clue}"),
+                        || "Действие открывает новую деталь обстановки.".to_owned(),
+                        |clue| format!("Найдена зацепка ({clue})."),
                     );
                     state_changes.push(line.clone());
                     entries.push(EpistemicEntry::new(
@@ -3627,27 +3669,42 @@ impl TurnCoordinator {
                         line,
                         campaign.turn,
                     ));
-                } else if !already_ticked
-                    && let Ok(Some((clock, current))) =
-                        self.current_clock_state(campaign_id, &scenario).await
-                    && current + 1 < clock.max
-                {
-                    let next_val = current.saturating_add(1);
-                    pending_events.push(GameEvent::ClockAdvanced {
-                        campaign_id: campaign_id.clone(),
-                        clock_name: clock.name.clone(),
-                        new_value: next_val,
-                        max_value: clock.max,
-                        reason: "Осложнение после неудачной попытки".to_owned(),
-                    });
-                    state_changes.push(format!(
-                        "{}: {current} -> {next_val}/{}",
-                        dnd_domain::scenario::format_clock_label(&clock.name),
-                        clock.max
-                    ));
+                } else if !already_ticked {
+                    match self.current_clock_state(campaign_id, &scenario).await {
+                        Ok(Some((clock, current))) if current < clock.max.saturating_sub(1) => {
+                            let next_val = current.saturating_add(1);
+                            pending_events.push(GameEvent::ClockAdvanced {
+                                campaign_id: campaign_id.clone(),
+                                clock_name: clock.name.clone(),
+                                new_value: next_val,
+                                max_value: clock.max,
+                                reason: "Осложнение после неудачной попытки".to_owned(),
+                            });
+                            state_changes.push(format!(
+                                "{}: {current} -> {next_val}/{}",
+                                dnd_domain::scenario::format_clock_label(&clock.name),
+                                clock.max
+                            ));
+                        }
+                        Ok(_) => {
+                            state_changes.push(
+                                "Осложнение, обстановка вокруг отряда накаляется.".to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                campaign_id = %campaign_id.0,
+                                error = %err,
+                                "failed to read front clock for empty-turn complication"
+                            );
+                            state_changes.push(
+                                "Осложнение, обстановка вокруг отряда накаляется.".to_owned(),
+                            );
+                        }
+                    }
                 } else {
                     state_changes
-                        .push("Осложнение, обстановка вокруг отряда накаляется".to_owned());
+                        .push("Осложнение, обстановка вокруг отряда накаляется.".to_owned());
                 }
             }
         }
@@ -3686,9 +3743,11 @@ impl TurnCoordinator {
             .active_enemies
             .iter()
             .any(dnd_domain::scenario::CombatEnemy::is_alive);
-        let enemy_defeated_this_turn = pending_events
-            .iter()
-            .any(|e| matches!(e, GameEvent::EnemyDamaged { defeated: true, .. }));
+        let any_enemy_defeated = projection.active_enemies.iter().any(|e| e.defeated);
+        let enemy_defeated_this_turn = any_enemy_defeated
+            || pending_events
+                .iter()
+                .any(|e| matches!(e, GameEvent::EnemyDamaged { defeated: true, .. }));
         let hero_downed_this_turn = pending_events.iter().any(|e| {
             matches!(
                 e,
@@ -3800,9 +3859,12 @@ impl TurnCoordinator {
 
         // Sync O(1) campaign projection for next turn.
         crate::v012::sync_projection_for_scene(&mut projection, active_scenario, &next_scene_id);
-        if window.kind == WindowKind::Action && !used_vote_extension {
+        if window.kind == WindowKind::Action && !used_vote_extension && !used_fallback {
             if next_scene_id == window.scene_id {
-                projection.scene_window_streak = projection.scene_window_streak.saturating_add(1);
+                if has_recorded_action && !had_living_enemies_at_window_start {
+                    projection.scene_window_streak =
+                        projection.scene_window_streak.saturating_add(1);
+                }
             } else {
                 projection.scene_window_streak = 0;
             }
@@ -5403,10 +5465,9 @@ impl TurnCoordinator {
                                 .count()
                                 == 1;
                         if staggered_enemies.contains(&enemy.id) || single_living_staggered {
-                            enemy_attacked_this_turn = true;
                             if stagger_logged.insert(enemy.id.clone()) {
                                 state_changes.push(format!(
-                                    "{} оглушен натиском и теряет ответный удар.",
+                                    "{}: ответный удар сорван натиском.",
                                     enemy.name
                                 ));
                             }
@@ -5415,7 +5476,7 @@ impl TurnCoordinator {
                                 &json!({
                                     "ok": true,
                                     "staggered": true,
-                                    "summary": "Противник оглушен натиском и пропускает ответный удар в этом окне.",
+                                    "summary": "Противник пропускает ответный удар в этом окне.",
                                 }),
                             ));
                             continue;
@@ -6094,7 +6155,7 @@ impl TurnCoordinator {
             }) && stagger_logged.insert(staggered.id.clone())
             {
                 state_changes.push(format!(
-                    "{} оглушен натиском и теряет ответный удар.",
+                    "{}: ответный удар сорван натиском.",
                     staggered.name
                 ));
             }

@@ -3873,7 +3873,7 @@ async fn crit_and_boss_phase_two_stagger_enemy_counterattack() {
     assert!(
         res.state_changes
             .iter()
-            .any(|line| line.contains("оглушен натиском")),
+            .any(|line| line.contains("ответный удар сорван натиском")),
         "expected stagger note in state_changes: {:?}",
         res.state_changes
     );
