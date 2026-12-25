@@ -8,6 +8,7 @@ use std::sync::Arc;
 use dnd_domain::model::{CampaignTone, UserId};
 use dnd_domain::window::{ActionWindow, TieBreaker, WindowKind};
 use dnd_engine::WindowResolution;
+use dnd_engine::post_decision::PrimaryPostKind;
 use dnd_storage::{PublicTurnRecord, Storage};
 use dnd_telemetry::Metrics;
 use teloxide::payloads::{AnswerCallbackQuerySetters as _, EditMessageTextSetters as _};
@@ -19,15 +20,16 @@ use crate::bot::{escape_html, fmt_msk, utf16_len, without_turn_invitation};
 use crate::target::{ChatTarget, send_text_html};
 use crate::{CB_PREFIX_DETAILS, CB_PREFIX_DETAILS_PAGE, TgBot, observe_tg};
 
-const BUDGET_URGENT_WORDS: usize = 22;
+const BUDGET_URGENT_WORDS: usize = dnd_engine::storyteller::prose_words(PrimaryPostKind::Threat);
 const BUDGET_URGENT_CHARS: usize = 380;
-const BUDGET_TURN_WORDS: usize = 35;
+const BUDGET_TURN_WORDS: usize = dnd_engine::storyteller::prose_words(PrimaryPostKind::Outcome);
 const BUDGET_TURN_CHARS: usize = 520;
-const BUDGET_LOCATION_WORDS: usize = 45;
-const BUDGET_START_WORDS: usize = 35;
+const BUDGET_LOCATION_WORDS: usize =
+    dnd_engine::storyteller::prose_words(PrimaryPostKind::Location);
+const BUDGET_START_WORDS: usize = dnd_engine::storyteller::prose_words(PrimaryPostKind::Prologue);
 const BUDGET_PAUSE_WORDS: usize = 35;
 const BUDGET_PAUSE_CHARS: usize = 380;
-const BUDGET_FINALE_WORDS: usize = 60;
+const BUDGET_FINALE_WORDS: usize = dnd_engine::storyteller::prose_words(PrimaryPostKind::Finale);
 const BUDGET_FINALE_CHARS: usize = 700;
 const DETAILS_PAGE_MAX_CHARS: usize = 1_800;
 const MAX_JOURNAL_UTF16: usize = 3_900;
@@ -44,6 +46,9 @@ pub enum ShortPostKind {
     Vote,
     Pause,
     Finale,
+    Reward,
+    Twist,
+    Rest,
 }
 
 impl ShortPostKind {
@@ -57,6 +62,9 @@ impl ShortPostKind {
             Self::Vote => "vote",
             Self::Pause => "pause",
             Self::Finale => "finale",
+            Self::Reward => "reward",
+            Self::Twist => "twist",
+            Self::Rest => "rest",
         }
     }
 
@@ -70,6 +78,9 @@ impl ShortPostKind {
             Self::Vote => "<b>Выбор маршрута</b>",
             Self::Pause => "<b>Пауза</b>",
             Self::Finale => "<b>Приключение завершено</b>",
+            Self::Reward => "<b>Награда</b>",
+            Self::Twist => "<b>Поворот</b>",
+            Self::Rest => "<b>Привал</b>",
         }
     }
 
@@ -82,6 +93,9 @@ impl ShortPostKind {
             Self::Pause => BUDGET_PAUSE_WORDS,
             Self::Finale => BUDGET_FINALE_WORDS,
             Self::TurnOutcome | Self::Vote => BUDGET_TURN_WORDS,
+            Self::Reward => dnd_engine::storyteller::prose_words(PrimaryPostKind::Reward),
+            Self::Twist => dnd_engine::storyteller::prose_words(PrimaryPostKind::Twist),
+            Self::Rest => dnd_engine::storyteller::prose_words(PrimaryPostKind::Rest),
         }
     }
 
@@ -91,7 +105,13 @@ impl ShortPostKind {
             Self::UrgentCombat => BUDGET_URGENT_CHARS,
             Self::Pause => BUDGET_PAUSE_CHARS,
             Self::Finale => BUDGET_FINALE_CHARS,
-            Self::Start | Self::TurnOutcome | Self::LocationEntry | Self::Vote => BUDGET_TURN_CHARS,
+            Self::Start
+            | Self::TurnOutcome
+            | Self::LocationEntry
+            | Self::Vote
+            | Self::Reward
+            | Self::Twist
+            | Self::Rest => BUDGET_TURN_CHARS,
         }
     }
 }
@@ -710,6 +730,16 @@ pub fn classify_resolution(res: &WindowResolution) -> ShortPostKind {
         ShortPostKind::Vote
     } else if res.urgent_combat {
         ShortPostKind::UrgentCombat
+    } else if res.public_story.is_some()
+        && let Some(decision) = &res.post_decision
+    {
+        match decision.kind {
+            PrimaryPostKind::Reward => ShortPostKind::Reward,
+            PrimaryPostKind::Twist => ShortPostKind::Twist,
+            PrimaryPostKind::Rest => ShortPostKind::Rest,
+            _ if res.next_scene_intro.is_some() => ShortPostKind::LocationEntry,
+            _ => ShortPostKind::TurnOutcome,
+        }
     } else if res.next_scene_intro.is_some() {
         ShortPostKind::LocationEntry
     } else {
@@ -767,12 +797,19 @@ fn build_footer_lines(
         ShortPostKind::Start
         | ShortPostKind::TurnOutcome
         | ShortPostKind::UrgentCombat
-        | ShortPostKind::LocationEntry => {
+        | ShortPostKind::LocationEntry
+        | ShortPostKind::Reward
+        | ShortPostKind::Twist
+        | ShortPostKind::Rest => {
             let mut lines = Vec::new();
             if let Some(window) = res.next_window.as_ref() {
                 lines.push(deadline_line(res.nearest_counter.as_deref(), window));
             }
-            let prompt = question.unwrap_or("Что делаете?");
+            let offered = res.public_story.as_ref().and_then(|story| {
+                (!story.action_labels.is_empty())
+                    .then(|| format!("Можно выбрать «{}».", story.action_labels.join("» или «")))
+            });
+            let prompt = offered.as_deref().or(question).unwrap_or("Что делаете?");
             let hint = if is_private {
                 "Напишите действие."
             } else {
@@ -814,10 +851,19 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         .map(|r| compact_roll_line(r))
         .filter(|r| !r.is_empty())
         .collect();
-    let prioritized_changes = prioritize_changes(&res.state_changes);
+    let prioritized_changes = prioritize_changes(
+        res.public_story
+            .as_ref()
+            .map_or(res.state_changes.as_slice(), |story| {
+                story.mechanics.as_slice()
+            }),
+    );
 
     let stripped_narration = without_turn_invitation(&res.narration);
-    let mut narration_sentences = split_sentences(stripped_narration);
+    let mut narration_sentences = res.public_story.as_ref().map_or_else(
+        || split_sentences(stripped_narration),
+        |story| story.lines.clone(),
+    );
     if kind == ShortPostKind::Pause {
         narration_sentences.retain(|s| !s.contains("/resume") && !s.contains("/new_oneshot"));
     } else if kind == ShortPostKind::Finale
@@ -828,10 +874,11 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     {
         narration_sentences.pop();
     }
-    let extracted_question = if matches!(
-        kind,
-        ShortPostKind::TurnOutcome | ShortPostKind::UrgentCombat | ShortPostKind::LocationEntry
-    ) {
+    let extracted_question = if res.public_story.is_none()
+        && matches!(
+            kind,
+            ShortPostKind::TurnOutcome | ShortPostKind::UrgentCombat | ShortPostKind::LocationEntry
+        ) {
         let mut last_question: Option<String> = None;
         while narration_sentences
             .last()
@@ -849,7 +896,8 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
 
     let mut prose_sentences = select_sentences(&narration_sentences, word_budget);
     let used_words: usize = prose_sentences.iter().map(|s| count_prose_words(s)).sum();
-    if kind == ShortPostKind::LocationEntry
+    if res.public_story.is_none()
+        && kind == ShortPostKind::LocationEntry
         && let Some(intro) = res.next_scene_intro.as_deref()
         && let Some(first_intro) = split_sentences(intro).into_iter().next()
     {
@@ -1484,6 +1532,7 @@ mod tests {
             urgent_combat: false,
             nearest_counter: Some("Часы «Обвал» 2/3".into()),
             post_decision: None,
+            public_story: None,
             card_version: 0,
             finish_outcome: None,
             campaign_tone: CampaignTone::Classic,
@@ -1495,6 +1544,43 @@ mod tests {
         assert!(!text.contains('Ё'), "unexpected Ё in: {text}");
         assert!(!text.contains('—'), "unexpected em dash in: {text}");
         assert!(!text.contains('\u{202f}'), "unexpected U+202F in: {text}");
+    }
+
+    #[test]
+    fn grounded_location_and_finale_render_saved_copy_without_unverified_prose() {
+        let mut res = base_resolution();
+        res.narration = "Заметка GM. Украдите солнце?".into();
+        res.state_changes = vec!["Заметка GM об уроне".into()];
+        res.next_scene_intro = Some("У входа пахнет сосной.".into());
+        res.roll_summaries = vec!["Лира: 12".into()];
+        res.public_story = Some(dnd_engine::storyteller::PublicStory {
+            lines: vec![
+                "Отряд удержал мост.".into(),
+                "У входа пахнет сосной.".into(),
+            ],
+            action_labels: vec!["Осмотреть сцену".into(), "Продвинуться вперед".into()],
+            mechanics: vec!["Лира: -2 HP, осталось 3.".into()],
+        });
+        let html = render_short_resolution(&res, false).main_html;
+        for expected in [
+            "Отряд удержал мост.",
+            "У входа пахнет сосной.",
+            "Осмотреть сцену",
+            "Продвинуться вперед",
+            "Лира · 12",
+            "Лира: -2 HP",
+        ] {
+            assert!(html.contains(expected), "{expected}: {html}");
+        }
+        assert!(!html.contains("Заметка GM"));
+        assert!(!html.contains("Украдите солнце"));
+        res.is_campaign_finished = true;
+        res.finish_outcome = Some("victory".into());
+        res.next_window = None;
+        let finale = render_short_resolution(&res, false);
+        assert_eq!(finale.kind, ShortPostKind::Finale);
+        assert!(!finale.main_html.contains("Осмотреть сцену"));
+        assert!(finale.main_html.contains("/export"));
     }
 
     #[test]

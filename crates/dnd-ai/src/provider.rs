@@ -54,6 +54,7 @@ pub enum LlmStage {
     AnswerQuestion,
     #[default]
     DmResolve,
+    PublicStory,
     ScenarioPitch,
     ScenarioGraph,
     Summary,
@@ -66,6 +67,7 @@ impl LlmStage {
             Self::StakesRouter => "stakes_router",
             Self::AnswerQuestion => "answer_question",
             Self::DmResolve => "dm_resolve",
+            Self::PublicStory => "public_story",
             Self::ScenarioPitch => "scenario_pitch",
             Self::ScenarioGraph => "scenario_graph",
             Self::Summary => "summary",

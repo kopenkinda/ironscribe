@@ -90,6 +90,10 @@ struct Cli {
     #[arg(long, env = "LLM_MODEL_BUILDER")]
     llm_model_builder: Option<String>,
 
+    /// Optional model for ordering already-confirmed public facts in short posts.
+    #[arg(long, env = "PUBLIC_STORY_MODEL")]
+    public_story_model: Option<String>,
+
     /// Optional reasoning effort for thinking DM models (e.g. `minimal`, `low`, `medium`)
     #[arg(long, env = "LLM_REASONING_EFFORT")]
     llm_reasoning_effort: Option<String>,
@@ -1216,9 +1220,9 @@ impl LlmProvider for ByokRoutingProvider {
                         proxy_url: self.proxy_url.clone(),
                     })?;
                     req.model = match req.stage {
-                        LlmStage::StakesRouter | LlmStage::AnswerQuestion => {
-                            rec.model_router.unwrap_or(rec.model_dm)
-                        }
+                        LlmStage::StakesRouter
+                        | LlmStage::AnswerQuestion
+                        | LlmStage::PublicStory => rec.model_router.unwrap_or(rec.model_dm),
                         _ => rec.model_dm,
                     };
                     return provider.complete(req).await;
@@ -1625,6 +1629,11 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         .map(ToOwned::to_owned)
         .or_else(|| normalized_dm_effort.as_ref().map(|_| "low".to_owned()));
     let mut coordinator = TurnCoordinator::new(storage, llm, cli.llm_model_dm.clone(), scenario)
+        .with_public_story_model(
+            cli.public_story_model
+                .clone()
+                .filter(|_| cli.short_delivery_enabled),
+        )
         .with_dm_reasoning_effort(normalized_dm_effort)
         .with_builder_reasoning_effort(builder_effort);
     if let Some(router_model) = cli

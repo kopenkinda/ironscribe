@@ -4,9 +4,10 @@
 //! from rescue opportunities, open ally plans, fresh clues/items, and primary paths.
 //! Models cannot invent arbitrary effects outside the engine's supported action catalog.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use dnd_domain::model::UserId;
+use dnd_domain::model::{CharacterSheet, UserId};
+use dnd_domain::window::{ActionWindow, PlayerSlotState};
 use serde::{Deserialize, Serialize};
 
 /// Priority category for grounded scene actions (#40). Lower ordinal ranks higher.
@@ -32,6 +33,113 @@ impl SceneActionCategory {
             Self::FreshLead => 2,
             Self::PrimaryPath => 3,
         }
+    }
+}
+
+/// Builds a compact [`SceneActionInput`] from currently persisted window + party state.
+#[must_use]
+pub fn scene_input_from_state(
+    window: &ActionWindow,
+    characters: &[CharacterSheet],
+) -> SceneActionInput {
+    let names: HashMap<UserId, &str> = characters
+        .iter()
+        .map(|c| (c.owner, c.name.as_str()))
+        .collect();
+    let mut downed_allies = Vec::new();
+    let mut downed_users = Vec::new();
+    let mut paused_users = Vec::new();
+    let mut ally_plans = Vec::new();
+    let mut items = Vec::new();
+
+    let active_slot_count = window
+        .slots
+        .values()
+        .filter(|s| !matches!(s, PlayerSlotState::Paused { .. }))
+        .count();
+
+    for (char_idx, c) in characters.iter().enumerate() {
+        if c.is_unconscious() {
+            downed_users.push(c.owner);
+            downed_allies.push(DownedAllyFact {
+                user: c.owner,
+                hero_name: c.name.clone(),
+                condition_version: 1,
+            });
+        }
+        for (idx, item) in c.inventory.iter().enumerate() {
+            let item_name = item.name.trim();
+            if item_name.is_empty() {
+                continue;
+            }
+            items.push(PartyItemFact {
+                item_id: format!("i{char_idx}_{idx}"),
+                label: item_name.to_string(),
+                owner: c.owner,
+                charges: 1,
+                requires_spirit: false,
+                condition_version: 1,
+            });
+        }
+    }
+
+    for (uid, slot) in &window.slots {
+        match slot {
+            PlayerSlotState::Paused { .. } => paused_users.push(*uid),
+            PlayerSlotState::ActionRecorded {
+                confirmed: false,
+                ready: false,
+                action_rev,
+                ..
+            } if active_slot_count >= 2 => {
+                let owner_name = names.get(uid).copied().unwrap_or("Союзник");
+                let short_id = format!("p{}", dnd_storage::short_window_hash(&uid.0.to_string()));
+                ally_plans.push(AllyPlanFact {
+                    owner: *uid,
+                    owner_name: owner_name.to_string(),
+                    plan_id: short_id,
+                    support_label: format!("Помочь: {owner_name}"),
+                    // Never embed raw unconfirmed draft text in shared callback popups.
+                    support_action_text: format!("Помогаю {owner_name} в текущем действии"),
+                    condition_version: (*action_rev).max(1),
+                });
+            }
+            PlayerSlotState::Pending | PlayerSlotState::ActionRecorded { .. } => {}
+        }
+    }
+
+    let primary_paths = vec![
+        FreshLeadFact {
+            lead_id: "scout".to_string(),
+            label: "Осмотреть сцену".to_string(),
+            effect_tag: "inspect".to_string(),
+            action_text: "Внимательно осматриваю сцену и ищу зацепки".to_string(),
+            one_shot: false,
+            no_risk: true,
+            condition_version: 1,
+        },
+        FreshLeadFact {
+            lead_id: "press".to_string(),
+            label: "Продвинуться вперед".to_string(),
+            effect_tag: "advance".to_string(),
+            action_text: "Продвигаюсь вперед по основной цели сцены".to_string(),
+            one_shot: false,
+            no_risk: false,
+            condition_version: 1,
+        },
+    ];
+
+    SceneActionInput {
+        downed_allies,
+        ally_plans,
+        fresh_leads: Vec::new(),
+        items,
+        primary_paths,
+        spirit_present: false,
+        used_one_shot_ids: Vec::new(),
+        paused_users,
+        downed_users,
+        urgent_defense_action: None,
     }
 }
 

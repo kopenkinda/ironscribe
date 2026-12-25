@@ -8,6 +8,7 @@ pub(crate) mod scenario_builder;
 pub mod scenario_gen;
 pub mod scene_actions;
 pub(crate) mod stakes;
+pub mod storyteller;
 pub mod v012;
 
 pub use coordinator::{EngineError, TurnCoordinator, WindowResolution};

@@ -493,9 +493,8 @@ pub async fn send_secret_teasers(
 ) {
     for stub in stubs {
         let html = format!(
-            "🔍 <b>{}</b> замечает кое-что личное: «{}»",
+            "🔍 <b>{}</b> замечает кое-что личное.",
             crate::bot::escape_html(&stub.recipient_name),
-            crate::bot::escape_html(&stub.title),
         );
         let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
             "Прочитать тайно",
@@ -503,6 +502,33 @@ pub async fn send_secret_teasers(
         )]]);
         let _ = send_text_html(bot, metrics, target, &html, Some(kb)).await;
     }
+}
+
+fn compact_secret(title: &str, body: &str) -> Option<String> {
+    let html = format!(
+        "🔒 <b>Личная тайна: {}</b>\n\n{}",
+        crate::bot::escape_html(title),
+        crate::bot::escape_html(body),
+    );
+    (html.encode_utf16().count() <= 3_800).then_some(html)
+}
+
+async fn secret_private_link(
+    bot: &TgBot,
+    q: &CallbackQuery,
+    secret_id: &str,
+    username: Option<&str>,
+) {
+    let text = username.map_or_else(
+        || "Откройте личный чат с ботом, чтобы прочитать тайну.".to_owned(),
+        |name| format!("Откройте в личке: https://t.me/{name}?start=secret_{secret_id}"),
+    );
+    let _ = bot
+        .answer_callback_query(q.id.clone())
+        .text(text)
+        .show_alert(true)
+        .send()
+        .await;
 }
 
 /// Deliver a secret via Bot API 10.5 ephemeral callback reply, NEVER leaking it to the group.
@@ -539,11 +565,10 @@ pub async fn deliver_secret_ephemeral_or_deeplink(
         let _ = bot.answer_callback_query(q.id.clone()).send().await;
         return;
     };
-    let html = format!(
-        "🔒 <b>Личная тайна: {}</b>\n\n{}",
-        crate::bot::escape_html(&secret.title),
-        crate::bot::escape_html(&secret.body),
-    );
+    let Some(html) = compact_secret(&secret.title, &secret.body) else {
+        secret_private_link(bot, q, secret_id, bot_username).await;
+        return;
+    };
     let params = EphemeralMessageParameters::for_callback_query(q.id.clone());
     let started = std::time::Instant::now();
     let res = bot
@@ -580,16 +605,7 @@ pub async fn deliver_secret_ephemeral_or_deeplink(
         }
     }
     // Strict non-leak fallback: DM deep link only, NEVER post body into group!
-    let msg_text = bot_username.map_or_else(
-        || "Ваш клиент не поддерживает скрытые сообщения. Откройте личный чат с ботом.".to_owned(),
-        |uname| format!("Откройте в личке: https://t.me/{uname}?start=secret_{secret_id}"),
-    );
-    let _ = bot
-        .answer_callback_query(q.id.clone())
-        .text(msg_text)
-        .show_alert(true)
-        .send()
-        .await;
+    secret_private_link(bot, q, secret_id, bot_username).await;
 }
 
 /// Sanitize a hero role tag for Telegram `setChatMemberTag` (max 16 chars, no emoji/control chars).

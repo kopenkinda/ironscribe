@@ -1613,6 +1613,15 @@ async fn zero_hp_applies_unconscious_and_healing_removes_it() {
             .iter()
             .any(|s| s.contains("без сознания"))
     );
+    let story1 = res1.public_story.as_ref().expect("public_story on 0 HP");
+    assert!(
+        story1
+            .lines
+            .iter()
+            .chain(&story1.mechanics)
+            .any(|s| s.contains("Без сознания")),
+        "{story1:?}"
+    );
     match coordinator
         .submit_action(&campaign.id, UserId(1), "встаю сам".into(), 3, 3_500)
         .await
@@ -1653,6 +1662,18 @@ async fn zero_hp_applies_unconscious_and_healing_removes_it() {
         res2.state_changes
             .iter()
             .any(|s| s.contains("приходит в сознание"))
+    );
+    let story2 = res2
+        .public_story
+        .as_ref()
+        .expect("public_story on heal from 0 HP");
+    assert!(
+        story2
+            .lines
+            .iter()
+            .chain(&story2.mechanics)
+            .any(|s| s.contains("снято состояние «Без сознания»")),
+        "{story2:?}"
     );
     assert!(matches!(
         res2.next_window
@@ -3024,29 +3045,56 @@ async fn three_consecutive_empty_vote_deadlines_preserve_scene_memory_and_threat
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn turn_resolution_persists_public_turn_record_without_gm_secrets() {
     let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
     storage.migrate().await.unwrap();
-    let scenario = starter_oneshot_ashen_dawn();
+    let mut scenario = starter_oneshot_ashen_dawn();
+    scenario.front.max = 0;
+    scenario.story_hooks.clear();
     let secret_marker = "СЕКРЕТНЫЙ_КОД_ДЛЯ_ЛИЧКИ_777";
     let dm_text = "Торин удержал цепь, но фонарь погас.";
     let llm = Arc::new(MockLlmProvider::new(vec![
-        resp_tools(vec![tool_call(
-            "sec1",
-            "send_secret",
-            json!({
-                "user_id": 1,
-                "title": "Записка под порогом",
-                "body": secret_marker,
-            }),
-        )]),
+        resp_tools(vec![
+            tool_call(
+                "sec1",
+                "send_secret",
+                json!({
+                    "user_id": 1,
+                    "title": "Записка под порогом",
+                    "body": secret_marker,
+                }),
+            ),
+            tool_call("hp", "change_hp", json!({"user": 1, "delta": -2})),
+            tool_call(
+                "reward",
+                "grant_item",
+                json!({"user": 1, "name": "Медный ключ", "quantity": 1}),
+            ),
+        ]),
         resp_text(dm_text),
+        resp_text(r#"{"facts":[0,999],"spotlight":999,"action":999}"#),
     ]));
-    let coordinator = TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario.clone());
-    let (camp, mut w) = coordinator
+    let coordinator = TurnCoordinator::new(
+        storage.clone(),
+        llm.clone(),
+        "mock".into(),
+        scenario.clone(),
+    )
+    .with_public_story_model(Some("editor".into()));
+    let (camp, _) = coordinator
         .start_oneshot(-9351, None, UserId(1), WindowPreset::Standard12h, 1_000)
         .await
         .unwrap();
+    let paused = coordinator
+        .join_with_pregen(&camp.id, UserId(2), PregenArchetype::Rogue)
+        .await
+        .unwrap();
+    coordinator
+        .pause_player(&camp.id, paused.owner)
+        .await
+        .unwrap();
+    let mut w = storage.get_open_window(&camp.id).await.unwrap().unwrap();
     w.record_action(UserId(1), "Удерживаю цепь".into(), 10, None)
         .unwrap();
     w.mark_ready(UserId(1)).unwrap();
@@ -3057,9 +3105,10 @@ async fn turn_resolution_persists_public_turn_record_without_gm_secrets() {
         .unwrap();
     let rec_id = res
         .turn_record_id
+        .as_deref()
         .expect("turn_record_id must be persisted");
     let rec = storage
-        .get_turn_record(&rec_id)
+        .get_turn_record(rec_id)
         .await
         .unwrap()
         .expect("turn record row");
@@ -3072,4 +3121,33 @@ async fn turn_resolution_persists_public_turn_record_without_gm_secrets() {
         }
     }
     assert!(!rec_json.contains(&w.scene_id));
+    let requests = llm.recorded_requests();
+    let editor = requests.last().unwrap();
+    assert_eq!(editor.stage, LlmStage::PublicStory);
+    let input = &editor.messages[1].content;
+    for private in [
+        secret_marker,
+        "Записка под порогом",
+        "Удерживаю цепь",
+        dm_text,
+        paused.name.as_str(),
+    ] {
+        assert!(!input.contains(private), "{private}");
+    }
+    let story = res.public_story.unwrap();
+    assert!(story.lines.iter().any(|line| line.contains("Медный ключ")));
+    assert!(
+        story.lines.iter().any(|line| line.contains("-2 HP"))
+            || story.mechanics.iter().any(|line| line.contains("-2 HP")),
+        "{story:?}"
+    );
+    let delivery = storage
+        .list_due_deliveries(200_000, 10, 10)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let replay: WindowResolution = serde_json::from_value(delivery.payload_json).unwrap();
+    assert_eq!(replay.public_story.as_ref(), Some(&story));
+    assert_eq!(replay.narration, res.narration);
 }

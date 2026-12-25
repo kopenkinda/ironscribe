@@ -318,6 +318,14 @@ pub fn apply_enemy_attack_to_hero<R: Rng + ?Sized>(
             temp_hp_delta: temp_delta,
             new_current: target.hp_current,
         });
+        if went_down {
+            events.push(GameEvent::ConditionApplied {
+                campaign_id: campaign_id.clone(),
+                character: target.id.clone(),
+                condition: Condition::Unconscious,
+                duration_rounds: None,
+            });
+        }
         let crit = if out.critical { " КРИТ!" } else { "" };
         let down = if went_down {
             " (без сознания!)"
@@ -374,6 +382,14 @@ pub fn apply_telegraphed_to_heroes<R: Rng + ?Sized>(
                 delta: hp_delta,
                 temp_hp_delta: temp_delta,
                 new_current: sheet.hp_current,
+            });
+        }
+        if went_down {
+            events.push(GameEvent::ConditionApplied {
+                campaign_id: campaign_id.clone(),
+                character: sheet.id.clone(),
+                condition: Condition::Unconscious,
+                duration_rounds: None,
             });
         }
         let status = if res.saved {

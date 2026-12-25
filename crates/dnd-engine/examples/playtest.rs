@@ -40,7 +40,7 @@ fn setting(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
+    if let Err(error) = Box::pin(run()).await {
         let detail = ["LLM_API_KEY", "LLM_BASE_URL", "HTTP_PROXY"]
             .into_iter()
             .filter_map(setting)

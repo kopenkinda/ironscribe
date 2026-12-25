@@ -379,6 +379,7 @@ fn transition_has_one_action_invitation_and_uses_rendered_player_intro() {
         urgent_combat: false,
         nearest_counter: None,
         post_decision: None,
+        public_story: None,
         card_version: 0,
         finish_outcome: None,
         campaign_tone: dnd_domain::model::CampaignTone::Classic,

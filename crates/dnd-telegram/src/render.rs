@@ -550,13 +550,13 @@ pub(crate) fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, S
                     ready,
                     ..
                 } => {
-                    let preview = escape_html(&truncate_preview(text, MAX_STATUS_PREVIEW_CHARS));
                     if let Some(roll) = locked_roll {
                         format!("готово, бросок {}", roll.total)
                     } else if *ready {
+                        let preview = escape_html(&public_intent_preview(text));
                         format!("готово: {preview}")
                     } else {
-                        format!("ждет броска: {preview}")
+                        "ждет подтверждения".to_owned()
                     }
                 }
             }
@@ -583,6 +583,18 @@ fn plain_slot_label(names: &HashMap<UserId, String>, user: UserId) -> String {
         .get(&user)
         .cloned()
         .unwrap_or_else(|| format!("Игрок {}", user.0))
+}
+
+fn public_intent_preview(text: &str) -> String {
+    let budget = dnd_engine::storyteller::prose_words(
+        dnd_engine::post_decision::PrimaryPostKind::IntentRefresh,
+    );
+    let preview = text
+        .split_whitespace()
+        .take(budget)
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_preview(&preview, MAX_STATUS_PREVIEW_CHARS)
 }
 
 fn plain_vote_option_label(window: &ActionWindow, user: UserId) -> Option<String> {
@@ -633,13 +645,13 @@ pub(crate) fn build_scoreboard_table_spec(
                     ready,
                     ..
                 } => {
-                    let preview = truncate_preview(text, MAX_STATUS_PREVIEW_CHARS);
                     if let Some(roll) = locked_roll {
                         format!("готово, бросок {}", roll.total)
                     } else if *ready {
+                        let preview = public_intent_preview(text);
                         format!("готово, {preview}")
                     } else {
-                        format!("ждет броска, {preview}")
+                        "ждет подтверждения".to_owned()
                     }
                 }
             }
