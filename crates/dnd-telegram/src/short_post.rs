@@ -51,6 +51,8 @@ pub enum ShortPostKind {
     Rest,
 }
 
+const SHORT_WINDOW_MS: u64 = 30 * 60 * 1000;
+
 impl ShortPostKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -72,9 +74,8 @@ impl ShortPostKind {
     const fn heading_html(self) -> &'static str {
         match self {
             Self::Start => "<b>Приключение началось</b>",
-            Self::TurnOutcome => "<b>Итог хода</b>",
+            Self::TurnOutcome | Self::LocationEntry => "",
             Self::UrgentCombat => "<b>Опасность</b>",
-            Self::LocationEntry => "<b>Новая сцена</b>",
             Self::Vote => "<b>Выбор маршрута</b>",
             Self::Pause => "<b>Пауза</b>",
             Self::Finale => "<b>Приключение завершено</b>",
@@ -935,6 +936,26 @@ pub fn render_short_start_with_tone(
     is_private: bool,
     tone: CampaignTone,
 ) -> RenderedShortPost {
+    render_short_start_for_window(
+        campaign_name,
+        player_intro,
+        0,
+        deadline_ms,
+        is_private,
+        tone,
+    )
+}
+
+/// Opening post aware of window duration so short live-evening sessions omit MSK deadlines.
+#[must_use]
+pub fn render_short_start_for_window(
+    campaign_name: &str,
+    player_intro: &str,
+    opens_at_ms: u64,
+    deadline_ms: u64,
+    is_private: bool,
+    tone: CampaignTone,
+) -> RenderedShortPost {
     let kind = ShortPostKind::Start;
     let heading = |name| format!("<b>Приключение «{}»</b>", escape_html(name));
     let badge: Vec<String> = if tone == CampaignTone::Classic {
@@ -950,14 +971,17 @@ pub fn render_short_start_with_tone(
     } else {
         "Ответьте на этот пост."
     };
-    let footer = vec![
-        format!("Срок ответа до {}", short_msk(deadline_ms)),
-        if opening_ends_with_question {
-            hint.to_owned()
-        } else {
-            format!("<b>Что делаете?</b> {hint}")
-        },
-    ];
+    let short_window =
+        opens_at_ms > 0 && deadline_ms.saturating_sub(opens_at_ms) <= SHORT_WINDOW_MS;
+    let mut footer = Vec::new();
+    if !short_window {
+        footer.push(format!("Срок ответа до {}", short_msk(deadline_ms)));
+    }
+    footer.push(if opening_ends_with_question {
+        hint.to_owned()
+    } else {
+        format!("<b>Что делаете?</b> {hint}")
+    });
     let char_budget = kind.visible_char_budget();
     let name_budget = char_budget.saturating_sub(count_visible_chars(&assemble_html(
         &heading(""),
@@ -1324,7 +1348,10 @@ fn build_footer_lines_with_hint_cap(
                         lines.push(tie.to_owned());
                     }
                 }
-                lines.push(deadline_line(res.nearest_counter.as_deref(), window));
+                let line = deadline_line(res.nearest_counter.as_deref(), window);
+                if !line.is_empty() {
+                    lines.push(line);
+                }
             }
             lines.push("Выберите маршрут кнопкой ниже.".to_owned());
             lines
@@ -1338,18 +1365,17 @@ fn build_footer_lines_with_hint_cap(
         | ShortPostKind::Rest => {
             let mut lines = Vec::new();
             if let Some(window) = res.next_window.as_ref() {
-                lines.push(deadline_line(res.nearest_counter.as_deref(), window));
+                let line = deadline_line(res.nearest_counter.as_deref(), window);
+                if !line.is_empty() {
+                    lines.push(line);
+                }
             }
-            let offered = res.public_story.as_ref().and_then(|story| {
-                (!story.action_labels.is_empty())
-                    .then(|| format!("Можно выбрать «{}».", story.action_labels.join("» или «")))
-            });
-            let prompt = offered.as_deref().or(question).unwrap_or("Что делаете?");
             let hint = if is_private {
                 "Напишите действие."
             } else {
-                "Ответьте на этот пост."
+                "Ответьте на пост."
             };
+            let prompt = question.unwrap_or("Что делаете?");
             lines.push(format!("<b>{}</b> {hint}", escape_html(prompt)));
             lines
         }
@@ -1357,8 +1383,16 @@ fn build_footer_lines_with_hint_cap(
 }
 
 fn deadline_line(counter: Option<&str>, window: &ActionWindow) -> String {
+    let short_window = window.opens_at_ms > 0
+        && window.deadline_ms.saturating_sub(window.opens_at_ms) <= SHORT_WINDOW_MS;
+    let cleaned = counter.map(normalize_ru_text).filter(|s| !s.is_empty());
+    if short_window {
+        return cleaned
+            .map(|c| escape_html(&clamp_chars_ellipsis(&c, 60)))
+            .unwrap_or_default();
+    }
     let deadline = short_msk(window.deadline_ms);
-    match counter.map(normalize_ru_text).filter(|s| !s.is_empty()) {
+    match cleaned {
         Some(c) => {
             let clamped = clamp_chars_ellipsis(&c, 60);
             format!("{} · Срок ответа до {deadline}", escape_html(&clamped))
@@ -2791,7 +2825,7 @@ mod tests {
         loc.next_scene_intro = Some("Ворота отворились. Двор пуст.".to_string());
         loc.narration = "Отряд входит во двор. Туман густой. Факелы едва горят.".to_string();
         let loc_post = render_short_resolution(&loc, false);
-        let loc_lead = decode_visible_text(loc_post.main_html.split("\n\n").nth(1).unwrap());
+        let loc_lead = decode_visible_text(loc_post.main_html.split("\n\n").next().unwrap());
         let loc_sentences = split_sentences(&loc_lead);
         assert_eq!(loc_sentences.len(), 2, "{loc_lead}");
         assert!(loc_sentences[0].contains("Отряд входит во двор."));
@@ -2958,13 +2992,27 @@ mod tests {
         for expected in [
             "Отряд удержал мост.",
             "У входа пахнет сосной.",
-            "Осмотреть сцену",
-            "Продвинуться вперед",
             "Лира · 12",
             "Лира: -2 HP",
         ] {
             assert!(html.contains(expected), "{expected}: {html}");
         }
+        assert!(!html.contains("Можно выбрать"));
+        assert!(!html.contains("Осмотреть сцену"));
+        assert!(!html.contains("Продвинуться вперед"));
+        let live_start = render_short_start_for_window(
+            "Живой вечер",
+            "В таверне гаснет свет.",
+            1_000_000,
+            1_000_000 + 15 * 60 * 1000,
+            false,
+            CampaignTone::Classic,
+        );
+        assert!(
+            !live_start.main_html.contains("Срок ответа до"),
+            "{}",
+            live_start.main_html
+        );
         assert!(!html.contains("Заметка GM"));
         assert!(!html.contains("Украдите солнце"));
         res.is_campaign_finished = true;

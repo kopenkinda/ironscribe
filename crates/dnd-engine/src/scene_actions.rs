@@ -117,6 +117,7 @@ pub fn scene_input_from_state(
             one_shot: false,
             no_risk: true,
             condition_version: 1,
+            quick_check: None,
         },
         FreshLeadFact {
             lead_id: "press".to_string(),
@@ -126,6 +127,7 @@ pub fn scene_input_from_state(
             one_shot: false,
             no_risk: false,
             condition_version: 1,
+            quick_check: None,
         },
     ];
 
@@ -141,6 +143,21 @@ pub fn scene_input_from_state(
         downed_users,
         urgent_defense_action: None,
     }
+}
+
+/// Pre-baked check specification enabling zero-LLM 1-tap dice rolls on scene buttons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickCheckSpec {
+    pub ability: dnd_domain::model::Ability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<dnd_domain::model::Skill>,
+    #[serde(default)]
+    pub is_save: bool,
+    #[serde(default)]
+    pub adaptive_attack: bool,
+    pub dc: u8,
+    pub check_label: String,
+    pub failure_cost: String,
 }
 
 /// A validated, fact-backed scene action button/entry offered to players.
@@ -192,6 +209,9 @@ pub struct SceneAction {
     /// Optional guard: requires an active spirit/ghost presence in the scene.
     #[serde(default)]
     pub requires_spirit_present: bool,
+    /// Optional pre-baked roll spec for instant 1-tap button execution without an LLM round trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_check: Option<QuickCheckSpec>,
 }
 
 /// Public snapshot of an item held by an active hero.
@@ -226,6 +246,8 @@ pub struct FreshLeadFact {
     pub one_shot: bool,
     pub no_risk: bool,
     pub condition_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_check: Option<QuickCheckSpec>,
 }
 
 /// Public snapshot of an ally currently unconscious (`0 HP`).
@@ -340,6 +362,7 @@ pub fn build_scene_actions(input: &SceneActionInput) -> Vec<SceneAction> {
             requires_item: None,
             requires_min_charges: 0,
             requires_spirit_present: false,
+            quick_check: None,
         });
     }
 
@@ -366,6 +389,7 @@ pub fn build_scene_actions(input: &SceneActionInput) -> Vec<SceneAction> {
             requires_item: None,
             requires_min_charges: 0,
             requires_spirit_present: false,
+            quick_check: None,
         });
     }
 
@@ -389,6 +413,7 @@ pub fn build_scene_actions(input: &SceneActionInput) -> Vec<SceneAction> {
             requires_item: None,
             requires_min_charges: 0,
             requires_spirit_present: false,
+            quick_check: lead.quick_check.clone(),
         });
     }
 
@@ -418,6 +443,7 @@ pub fn build_scene_actions(input: &SceneActionInput) -> Vec<SceneAction> {
             requires_item: Some(item.item_id.clone()),
             requires_min_charges: 1,
             requires_spirit_present: item.requires_spirit,
+            quick_check: None,
         });
     }
 
@@ -441,6 +467,7 @@ pub fn build_scene_actions(input: &SceneActionInput) -> Vec<SceneAction> {
             requires_item: None,
             requires_min_charges: 0,
             requires_spirit_present: false,
+            quick_check: path.quick_check.clone(),
         });
     }
 
@@ -533,6 +560,7 @@ mod tests {
             one_shot,
             no_risk: false,
             condition_version: 1,
+            quick_check: None,
         }
     }
 
