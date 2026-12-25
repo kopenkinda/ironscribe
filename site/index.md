@@ -2,7 +2,7 @@
 
 An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.
 
-Version 0.15.0, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
+Version 0.16.0, released 2026-12-25. Source repository at https://github.com/websanya/ironscribe.
 
 ## Talk all you like. The bot waits.
 
@@ -64,3 +64,5 @@ You can't upload a character sheet in Telegram. Send /join to pick a fighter, ro
 ### What does it cost?
 
 Ironscribe is free and open source. You cover hosting and any fees your model provider charges.
+
+Design by [Dmitrii Kopenkin](https://github.com/kopenkinda). Contributors [Nikita Tarasov](https://github.com/e1ementar) and [Dmitrii Kopenkin](https://github.com/kopenkinda).

@@ -6,7 +6,7 @@
 
 Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels.
 
-### Verified facts (v0.15.0, 2026-12-21)
+### Verified facts (v0.16.0, 2026-12-25)
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
@@ -16,13 +16,16 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
 - Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
 - Compact single-card turn delivery (`/brief [on|off]`, `SHORT_DELIVERY_ENABLED=true` by default) caps prose length and visible character count, moves oversized roll math into one overflow reply, and stores public turn records in `turn_records` for paginated ephemeral or DM viewing with zero extra LLM calls.
+- Opt-in illustrated scenes (openings and milestones) via `/illustrations [on|off|default]` (chat-level switch, up to 4 reviewed covers per adventure; `default` falls back to `ILLUSTRATED_CHAT_IDS` in groups and stays off in DMs).
+- Privacy-safe `ironscribe_play_*` OpenMetrics aggregates track the play funnel, post budget, and photo outcomes without per-user data.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
 
-### Non-goals in v0.15.0
+### Non-goals in v0.16.0
 
 - No Telegram Mini App UI yet.
-- No voice-to-text transcription or live chat image generation.
+- No voice-to-text transcription.
+- No live AI image generation inside chats (reviewed local covers are opt-in via /illustrations).
 - No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
 - No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
