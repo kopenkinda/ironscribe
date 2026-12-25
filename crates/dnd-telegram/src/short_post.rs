@@ -116,6 +116,24 @@ impl ShortPostKind {
     }
 }
 
+impl ShortPostKind {
+    #[must_use]
+    pub(crate) const fn telemetry_label(self) -> dnd_telemetry::PostKindLabel {
+        match self {
+            Self::Start => dnd_telemetry::PostKindLabel::Start,
+            Self::LocationEntry => dnd_telemetry::PostKindLabel::LocationEntry,
+            Self::TurnOutcome | Self::Reward | Self::Rest => {
+                dnd_telemetry::PostKindLabel::TurnOutcome
+            }
+            Self::UrgentCombat => dnd_telemetry::PostKindLabel::UrgentCombat,
+            Self::Twist => dnd_telemetry::PostKindLabel::Twist,
+            Self::Vote => dnd_telemetry::PostKindLabel::Vote,
+            Self::Pause => dnd_telemetry::PostKindLabel::PauseSummary,
+            Self::Finale => dnd_telemetry::PostKindLabel::Finale,
+        }
+    }
+}
+
 /// Rendered compact message ready for delivery, with optional overflow journal reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedShortPost {
@@ -124,9 +142,23 @@ pub struct RenderedShortPost {
     pub journal_html: Option<String>,
     pub prose_words: usize,
     pub visible_chars: usize,
+    pub clamped: bool,
 }
 
 impl RenderedShortPost {
+    pub(crate) fn budget_outcome(&self) -> dnd_telemetry::PostBudgetOutcomeLabel {
+        if self.journal_html.is_some() {
+            dnd_telemetry::PostBudgetOutcomeLabel::JournalOverflow
+        } else if self.clamped
+            || self.prose_words > self.kind.prose_word_budget()
+            || self.visible_chars > self.kind.visible_char_budget()
+        {
+            dnd_telemetry::PostBudgetOutcomeLabel::Clamped
+        } else {
+            dnd_telemetry::PostBudgetOutcomeLabel::WithinBudget
+        }
+    }
+
     pub(crate) fn opening_caption(&self) -> Option<&str> {
         (self.kind == ShortPostKind::Start)
             .then(|| self.photo_caption())
@@ -977,6 +1009,7 @@ pub fn render_short_start_with_tone(
         journal_html: None,
         prose_words,
         visible_chars,
+        clamped: false,
     }
 }
 
@@ -1639,7 +1672,9 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     );
 
     let prose_floor = usize::from(kind != ShortPostKind::Finale);
+    let mut was_clamped = false;
     while count_visible_chars(&main_html) > char_budget && prose_sentences.len() > prose_floor {
+        was_clamped = true;
         prose_sentences.pop();
         full_details = build_full_details(&prose_sentences);
         chosen_details.clone_from(&full_details);
@@ -1652,6 +1687,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     }
 
     if kind == ShortPostKind::Vote && count_visible_chars(&main_html) > char_budget {
+        was_clamped = true;
         prose_sentences.clear();
         full_details = build_full_details(&prose_sentences);
         chosen_details.clone_from(&full_details);
@@ -1736,6 +1772,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
 
     // Final hard guard: never exceed visible_char_budget if a shorter complete fallback fits.
     if count_visible_chars(&main_html) > char_budget {
+        was_clamped = true;
         if kind == ShortPostKind::Finale {
             prose_sentences.clear();
         } else {
@@ -1800,6 +1837,7 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         journal_html,
         prose_words,
         visible_chars,
+        clamped: was_clamped,
     }
 }
 
@@ -2885,6 +2923,12 @@ mod tests {
             choice_facts: Vec::new(),
             clock_shift: None,
             campaign_tone: CampaignTone::Classic,
+            active_party_size: 1,
+            overdue_close_lag_ms: None,
+            committed_at_ms: None,
+            deadline_dropped_slots: 0,
+            auto_paused: false,
+            items_spent_count: 0,
         }
     }
 

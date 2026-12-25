@@ -386,6 +386,12 @@ fn transition_has_one_action_invitation_and_uses_rendered_player_intro() {
         choice_facts: Vec::new(),
         clock_shift: None,
         campaign_tone: dnd_domain::model::CampaignTone::Classic,
+        active_party_size: 1,
+        overdue_close_lag_ms: None,
+        committed_at_ms: None,
+        deadline_dropped_slots: 0,
+        auto_paused: false,
+        items_spent_count: 0,
     };
     let text = format_resolution(&result);
     assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди <b>ниша</b> &amp; лестница."));
@@ -765,4 +771,12 @@ fn v012_callback_alert_preserves_user_reason_and_sanitizes_internal_errors() {
         },
     ));
     assert!(!storage_msg.contains("internal-row-id"));
+}
+
+#[test]
+fn slot_started_ignores_edits_and_revisions() {
+    assert!(should_record_slot_started(false, false, 1));
+    assert!(!should_record_slot_started(true, false, 2));
+    assert!(!should_record_slot_started(false, true, 1));
+    assert!(!should_record_slot_started(false, false, 2));
 }

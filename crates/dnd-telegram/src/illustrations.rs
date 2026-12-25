@@ -518,6 +518,11 @@ async fn decorate_for_window(
             | dnd_storage::IllustrationClaim::AlreadyClaimed),
         ) => claim,
         Ok(dnd_storage::IllustrationClaim::CapReached) => {
+            ctx.metrics.record_photo_outcome(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PhotoSourceLabel::Catalog,
+                dnd_telemetry::PhotoOutcomeLabel::CapReached,
+            );
             tracing::debug!(
                 campaign_id = %window.campaign_id.0,
                 "campaign illustration cap reached; keeping text post"
@@ -530,6 +535,20 @@ async fn decorate_for_window(
         }
     };
     let outcome = decorate(ctx, bot, sent, caption, keyboard, cover).await;
+    let photo_outcome = match outcome {
+        Some(CoverOutcome::Applied) => Some(dnd_telemetry::PhotoOutcomeLabel::Applied),
+        Some(CoverOutcome::ApiError) => Some(dnd_telemetry::PhotoOutcomeLabel::ApiError),
+        Some(CoverOutcome::NetworkError) => Some(dnd_telemetry::PhotoOutcomeLabel::NetworkError),
+        Some(CoverOutcome::Timeout) => Some(dnd_telemetry::PhotoOutcomeLabel::Timeout),
+        None => None,
+    };
+    if let Some(reason) = photo_outcome {
+        ctx.metrics.record_photo_outcome(
+            dnd_telemetry::GameModeLabel::D20,
+            dnd_telemetry::PhotoSourceLabel::Catalog,
+            reason,
+        );
+    }
     if should_release_slot(claim, outcome)
         && let Err(err) = ctx
             .coordinator

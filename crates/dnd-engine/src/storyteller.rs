@@ -1301,6 +1301,12 @@ mod tests {
             choice_facts: Vec::new(),
             clock_shift: None,
             campaign_tone: dnd_domain::model::CampaignTone::Classic,
+            active_party_size: 1,
+            overdue_close_lag_ms: None,
+            committed_at_ms: None,
+            deadline_dropped_slots: 0,
+            auto_paused: false,
+            items_spent_count: 0,
         };
 
         let solo_in = from_turn(&make_res(), &make_closed(&[1]), &[], &party);

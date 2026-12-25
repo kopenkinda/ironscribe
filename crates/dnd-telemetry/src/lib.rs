@@ -318,6 +318,99 @@ pub enum ActiveWindowLabel {
     D7,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum GameModeLabel {
+    D20,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PartySizeLabel {
+    Solo,
+    Duo,
+    SmallGroup,
+    LargeGroup,
+}
+
+impl PartySizeLabel {
+    #[must_use]
+    pub const fn from_count(count: usize) -> Self {
+        match count {
+            0 | 1 => Self::Solo,
+            2 => Self::Duo,
+            3 | 4 => Self::SmallGroup,
+            _ => Self::LargeGroup,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum InputSourceLabel {
+    System,
+    TextReply,
+    SceneButton,
+    Callback,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PlayStageLabel {
+    UiReply,
+    OverdueCloseLag,
+    CommitToDelivery,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PlayEventLabel {
+    LobbyOpened,
+    CampaignStarted,
+    CampaignFinished,
+    CampaignPaused,
+    SceneDelivered,
+    FinaleDelivered,
+    DeliveryFailed,
+    DeliveryDead,
+    SlotStarted,
+    SlotConfirmed,
+    SlotCancelled,
+    SlotDroppedDeadline,
+    AssistConfirmed,
+    ProposalOffered,
+    ProposalSelected,
+    ItemSpent,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PostKindLabel {
+    Start,
+    LocationEntry,
+    TurnOutcome,
+    UrgentCombat,
+    Twist,
+    Vote,
+    PauseSummary,
+    Finale,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PostBudgetOutcomeLabel {
+    WithinBudget,
+    JournalOverflow,
+    Clamped,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PhotoSourceLabel {
+    Catalog,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum PhotoOutcomeLabel {
+    Applied,
+    CapReached,
+    ApiError,
+    NetworkError,
+    Timeout,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct BuildInfoLabels {
     version: String,
@@ -393,6 +486,35 @@ struct ChatStatusLabels {
     status: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PlayStageLabels {
+    mode: GameModeLabel,
+    party_size: PartySizeLabel,
+    stage: PlayStageLabel,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PlayEventLabels {
+    mode: GameModeLabel,
+    party_size: PartySizeLabel,
+    source: InputSourceLabel,
+    event: PlayEventLabel,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PostBudgetLabels {
+    mode: GameModeLabel,
+    kind: PostKindLabel,
+    outcome: PostBudgetOutcomeLabel,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PhotoOutcomeLabels {
+    mode: GameModeLabel,
+    source: PhotoSourceLabel,
+    reason: PhotoOutcomeLabel,
+}
+
 pub struct Metrics {
     registry: Registry,
     started_at: Instant,
@@ -434,6 +556,10 @@ pub struct Metrics {
     cleanup_deleted: Counter,
     cleanup_cancelled: Counter,
     changelog_announced: Counter,
+    play_stage_duration: Family<PlayStageLabels, Histogram>,
+    play_events: Family<PlayEventLabels, Counter>,
+    play_post_budget: Family<PostBudgetLabels, Counter>,
+    play_photo_outcomes: Family<PhotoOutcomeLabels, Counter>,
 }
 
 impl Metrics {
@@ -456,6 +582,37 @@ impl Metrics {
             "ironscribe_telegram_updates",
             "Incoming Telegram updates by kind and chat type",
             telegram_updates.clone(),
+        );
+
+        let play_stage_duration =
+            Family::<PlayStageLabels, Histogram>::new_with_constructor(|| {
+                Histogram::new(exponential_buckets(0.05, 2.0, 15))
+            });
+        registry.register(
+            "ironscribe_play_stage_duration_seconds",
+            "Play stage latency in seconds (UI reply, overdue close lag, commit to delivery)",
+            play_stage_duration.clone(),
+        );
+
+        let play_events = Family::<PlayEventLabels, Counter>::default();
+        registry.register(
+            "ironscribe_play_events",
+            "Privacy-safe play lifecycle, slot participation, proposal, and item events",
+            play_events.clone(),
+        );
+
+        let play_post_budget = Family::<PostBudgetLabels, Counter>::default();
+        registry.register(
+            "ironscribe_play_post_budget",
+            "Short post budget compliance and overflow outcomes",
+            play_post_budget.clone(),
+        );
+
+        let play_photo_outcomes = Family::<PhotoOutcomeLabels, Counter>::default();
+        registry.register(
+            "ironscribe_play_photo_outcomes",
+            "Scene illustration cover outcomes by source and reason",
+            play_photo_outcomes.clone(),
         );
 
         let commands = Family::<CommandLabels, Counter>::default();
@@ -743,6 +900,10 @@ impl Metrics {
             cleanup_deleted,
             cleanup_cancelled,
             changelog_announced,
+            play_stage_duration,
+            play_events,
+            play_post_budget,
+            play_photo_outcomes,
         }
     }
 
@@ -796,6 +957,91 @@ impl Metrics {
 
     pub fn record_changelog_announced(&self) {
         self.changelog_announced.inc();
+    }
+
+    pub fn record_play_stage_duration(
+        &self,
+        mode: GameModeLabel,
+        party_size: PartySizeLabel,
+        stage: PlayStageLabel,
+        duration_secs: f64,
+    ) {
+        if duration_secs.is_finite() {
+            self.play_stage_duration
+                .get_or_create(&PlayStageLabels {
+                    mode,
+                    party_size,
+                    stage,
+                })
+                .observe(duration_secs.max(0.0));
+        }
+    }
+
+    pub fn record_play_event(
+        &self,
+        mode: GameModeLabel,
+        party_size: PartySizeLabel,
+        source: InputSourceLabel,
+        event: PlayEventLabel,
+    ) {
+        self.play_events
+            .get_or_create(&PlayEventLabels {
+                mode,
+                party_size,
+                source,
+                event,
+            })
+            .inc();
+    }
+
+    pub fn record_play_event_by(
+        &self,
+        mode: GameModeLabel,
+        party_size: PartySizeLabel,
+        source: InputSourceLabel,
+        event: PlayEventLabel,
+        count: u64,
+    ) {
+        if count > 0 {
+            self.play_events
+                .get_or_create(&PlayEventLabels {
+                    mode,
+                    party_size,
+                    source,
+                    event,
+                })
+                .inc_by(count);
+        }
+    }
+
+    pub fn record_post_budget(
+        &self,
+        mode: GameModeLabel,
+        kind: PostKindLabel,
+        outcome: PostBudgetOutcomeLabel,
+    ) {
+        self.play_post_budget
+            .get_or_create(&PostBudgetLabels {
+                mode,
+                kind,
+                outcome,
+            })
+            .inc();
+    }
+
+    pub fn record_photo_outcome(
+        &self,
+        mode: GameModeLabel,
+        source: PhotoSourceLabel,
+        reason: PhotoOutcomeLabel,
+    ) {
+        self.play_photo_outcomes
+            .get_or_create(&PhotoOutcomeLabels {
+                mode,
+                source,
+                reason,
+            })
+            .inc();
     }
 
     pub fn record_roll(&self, natural_d20: Option<u8>) {
@@ -1816,6 +2062,28 @@ mod tests {
         m.record_db_op("upsert_window", 0.005, true, true);
         m.record_tg_api("sendMessage", true, 0.2, true);
         m.record_sweeper_tick(0.02);
+        m.record_play_stage_duration(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            PlayStageLabel::UiReply,
+            0.25,
+        );
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            InputSourceLabel::System,
+            PlayEventLabel::LobbyOpened,
+        );
+        m.record_post_budget(
+            GameModeLabel::D20,
+            PostKindLabel::Start,
+            PostBudgetOutcomeLabel::WithinBudget,
+        );
+        m.record_photo_outcome(
+            GameModeLabel::D20,
+            PhotoSourceLabel::Catalog,
+            PhotoOutcomeLabel::Applied,
+        );
         let openmetrics = m.encode_openmetrics();
 
         for panel in prom["panels"].as_array().unwrap() {
@@ -1868,6 +2136,156 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn play_telemetry_encodes_closed_labels_without_pii() {
+        assert_eq!(PartySizeLabel::from_count(0), PartySizeLabel::Solo);
+        assert_eq!(PartySizeLabel::from_count(1), PartySizeLabel::Solo);
+        assert_eq!(PartySizeLabel::from_count(2), PartySizeLabel::Duo);
+        assert_eq!(PartySizeLabel::from_count(3), PartySizeLabel::SmallGroup);
+        assert_eq!(PartySizeLabel::from_count(4), PartySizeLabel::SmallGroup);
+        assert_eq!(PartySizeLabel::from_count(5), PartySizeLabel::LargeGroup);
+        assert_eq!(PartySizeLabel::from_count(12), PartySizeLabel::LargeGroup);
+
+        let m = Metrics::new("test", "sqlite");
+
+        m.record_play_stage_duration(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            PlayStageLabel::UiReply,
+            0.42,
+        );
+        m.record_play_stage_duration(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            PlayStageLabel::OverdueCloseLag,
+            1.5,
+        );
+        m.record_play_stage_duration(
+            GameModeLabel::D20,
+            PartySizeLabel::Solo,
+            PlayStageLabel::CommitToDelivery,
+            2.0,
+        );
+        // NaN is ignored entirely: no Solo/UiReply series is created.
+        m.record_play_stage_duration(
+            GameModeLabel::D20,
+            PartySizeLabel::Solo,
+            PlayStageLabel::UiReply,
+            f64::NAN,
+        );
+        // Negative durations clamp to 0.0 instead of poisoning the sum.
+        m.record_play_stage_duration(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            PlayStageLabel::CommitToDelivery,
+            -0.5,
+        );
+
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            InputSourceLabel::TextReply,
+            PlayEventLabel::SlotStarted,
+        );
+        // count == 0 is a no-op: SlotStarted stays at 1.
+        m.record_play_event_by(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            InputSourceLabel::TextReply,
+            PlayEventLabel::SlotStarted,
+            0,
+        );
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            InputSourceLabel::TextReply,
+            PlayEventLabel::SlotCancelled,
+        );
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::SmallGroup,
+            InputSourceLabel::TextReply,
+            PlayEventLabel::SlotDroppedDeadline,
+        );
+        m.record_play_event_by(
+            GameModeLabel::D20,
+            PartySizeLabel::LargeGroup,
+            InputSourceLabel::SceneButton,
+            PlayEventLabel::ItemSpent,
+            0,
+        );
+        m.record_play_event_by(
+            GameModeLabel::D20,
+            PartySizeLabel::LargeGroup,
+            InputSourceLabel::SceneButton,
+            PlayEventLabel::ItemSpent,
+            2,
+        );
+        // A zero-only count must not create a series at all.
+        m.record_play_event_by(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            InputSourceLabel::Callback,
+            PlayEventLabel::ProposalOffered,
+            0,
+        );
+
+        m.record_post_budget(
+            GameModeLabel::D20,
+            PostKindLabel::Start,
+            PostBudgetOutcomeLabel::WithinBudget,
+        );
+        m.record_post_budget(
+            GameModeLabel::D20,
+            PostKindLabel::Finale,
+            PostBudgetOutcomeLabel::JournalOverflow,
+        );
+        m.record_post_budget(
+            GameModeLabel::D20,
+            PostKindLabel::TurnOutcome,
+            PostBudgetOutcomeLabel::Clamped,
+        );
+
+        m.record_photo_outcome(
+            GameModeLabel::D20,
+            PhotoSourceLabel::Catalog,
+            PhotoOutcomeLabel::Applied,
+        );
+        m.record_photo_outcome(
+            GameModeLabel::D20,
+            PhotoSourceLabel::Catalog,
+            PhotoOutcomeLabel::CapReached,
+        );
+        m.record_photo_outcome(
+            GameModeLabel::D20,
+            PhotoSourceLabel::Catalog,
+            PhotoOutcomeLabel::ApiError,
+        );
+
+        let openmetrics = m.encode_openmetrics();
+
+        assert!(openmetrics.contains("ironscribe_play_stage_duration_seconds_bucket"));
+        assert!(openmetrics.contains(
+            "ironscribe_play_events_total{mode=\"D20\",party_size=\"SmallGroup\",source=\"TextReply\",event=\"SlotStarted\"} 1"
+        ));
+        assert!(openmetrics.contains("ironscribe_play_post_budget_total"));
+        assert!(openmetrics.contains("ironscribe_play_photo_outcomes_total"));
+        // NaN observation left no series behind.
+        assert!(!openmetrics.contains("party_size=\"Solo\",stage=\"UiReply\""));
+        // -0.5 clamped to 0.0: no negative value leaked into the sum.
+        assert!(!openmetrics.contains("-0.5"));
+        // Zero-count event created no series.
+        assert!(!openmetrics.contains("event=\"ProposalOffered\""));
+
+        for pii in ["chat_id", "user_id", "campaign_id", "window_id"] {
+            assert!(
+                !openmetrics.contains(pii),
+                "PII label '{pii}' leaked into OpenMetrics output"
+            );
         }
     }
 }

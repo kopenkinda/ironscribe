@@ -2163,8 +2163,8 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
-    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()> {
-        sqlx::query(
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<bool> {
+        let res = sqlx::query(
             "UPDATE pending_deliveries
                 SET status = 'delivered',
                     delivered_at_ms = $2
@@ -2174,7 +2174,7 @@ impl Storage for PostgresStorage {
         .bind(to_i64(now_ms)?)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn mark_first_delivery_part(&self, id: &str) -> Result<bool> {

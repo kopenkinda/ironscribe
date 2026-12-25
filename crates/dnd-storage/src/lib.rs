@@ -246,6 +246,7 @@ async fn assert_initial_delivery_part_survives_retry(
     assert_eq!(retry.sent_parts, 1);
     assert!(!storage.mark_first_delivery_part(id).await.unwrap());
     storage.mark_delivery_succeeded(id, retry_at).await.unwrap();
+    assert!(!storage.mark_delivery_succeeded(id, retry_at).await.unwrap());
     assert!(!storage.mark_first_delivery_part(id).await.unwrap());
 }
 
@@ -600,7 +601,8 @@ pub trait Storage: Send + Sync {
     async fn mark_delivery_progress(&self, id: &str, sent_parts: u32) -> Result<()>;
     /// Records a sent primary card once. Only the successful caller may decorate that card.
     async fn mark_first_delivery_part(&self, id: &str) -> Result<bool>;
-    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()>;
+    /// Mark a pending delivery succeeded. Returns `true` only on the first `pending -> delivered` transition.
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<bool>;
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()>;
     async fn mark_delivery_dead(&self, id: &str) -> Result<()>;
     async fn prune_delivered_outbox(&self, older_than_ms: u64) -> Result<u64>;

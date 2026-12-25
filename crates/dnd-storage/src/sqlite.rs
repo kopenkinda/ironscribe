@@ -2246,8 +2246,8 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
-    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()> {
-        sqlx::query(
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<bool> {
+        let res = sqlx::query(
             "UPDATE pending_deliveries
                 SET status = 'delivered',
                     delivered_at_ms = ?2
@@ -2257,7 +2257,7 @@ impl Storage for SqliteStorage {
         .bind(to_i64(now_ms)?)
         .execute(&self.writer)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn mark_first_delivery_part(&self, id: &str) -> Result<bool> {
@@ -3783,10 +3783,18 @@ mod tests {
         assert_eq!(due[0].id, "win-42:msg-2");
 
         // Success ack writes tombstone (re-enqueueing same id is a no-op!).
-        storage
-            .mark_delivery_succeeded("win-42:msg-1", 3_000)
-            .await
-            .unwrap();
+        assert!(
+            storage
+                .mark_delivery_succeeded("win-42:msg-1", 3_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .mark_delivery_succeeded("win-42:msg-1", 3_001)
+                .await
+                .unwrap()
+        );
         storage.enqueue_pending_delivery(&first).await.unwrap();
         let remaining = storage.list_due_deliveries(5_000, 5, 10).await.unwrap();
         assert_eq!(remaining.len(), 1);

@@ -29,6 +29,19 @@ use tg_raw::{ButtonAppearance, ButtonPolicy, ButtonStyle, RawObserver, StyledBot
 /// `tg-raw::StyledBot` for Bot API 10.5 styled and disabled inline buttons.
 pub type TgBot = Throttle<StyledBot>;
 
+/// Active (non-paused) party size for telemetry across all stages.
+#[must_use]
+pub(crate) fn active_party_size(
+    window: &dnd_domain::window::ActionWindow,
+) -> dnd_telemetry::PartySizeLabel {
+    let active = window
+        .slots
+        .values()
+        .filter(|s| !matches!(s, dnd_domain::window::PlayerSlotState::Paused { .. }))
+        .count();
+    dnd_telemetry::PartySizeLabel::from_count(active.max(1))
+}
+
 /// Callback data prefixes used by [`IronscribeButtonPolicy`] to assign Bot API 10.5 styles.
 pub const CB_PREFIX_ROLL: &str = "r:";
 pub const CB_PREFIX_SAFE: &str = "sf:";
