@@ -145,7 +145,8 @@ impl RenderedShortPost {
     fn photo_caption(&self) -> Option<&str> {
         (self.prose_words <= self.kind.prose_word_budget()
             && self.visible_chars <= self.kind.visible_char_budget()
-            && decode_visible_text(&self.main_html).encode_utf16().count() <= 1024)
+            && decode_visible_text(&self.main_html).encode_utf16().count() <= 1024
+            && utf16_len(&self.main_html) <= 4096)
             .then_some(self.main_html.as_str())
     }
 }
@@ -202,6 +203,8 @@ pub(crate) fn normalize_ru_text(input: &str) -> String {
         .replace('\u{0401}', "Е")
         .replace('\u{202f}', " ")
         .replace(" \u{2014} ", ", ")
+        .replace("\u{2014} ", ", ")
+        .replace(" \u{2014}", ",")
         .replace('\u{2014}', ", ")
         .replace(" \u{2013} ", ", ")
         .trim()
@@ -260,9 +263,78 @@ fn strip_md_markers(input: &str) -> String {
     normalize_ru_text(&out)
 }
 
+/// Strip heading prefixes and backticks while preserving paired `**...**` bold
+/// markers, so narration and intro prose keep their emphasis inside Telegram HTML.
+/// `strip_md_markers` stays unchanged for plain alert excerpts.
+fn strip_md_keep_bold(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let body = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start()
+            .replace('`', "");
+        let body = body.trim();
+        if !body.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(body);
+        }
+    }
+    normalize_ru_text(&out)
+}
+
+/// Repair `**` spans cut in half by a split so each piece keeps balanced spans.
+fn rebalance_bold_spans(pieces: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(pieces.len());
+    let mut bold_open = false;
+    let last = pieces.len();
+    for (idx, piece) in pieces.iter().enumerate() {
+        let mut cur = piece.clone();
+        if bold_open && !piece.trim().is_empty() {
+            cur.insert_str(0, "**");
+        }
+        if exact_bold_run_count(piece) % 2 == 1 {
+            bold_open = !bold_open;
+        }
+        if bold_open && idx + 1 < last && !cur.trim().is_empty() {
+            let trimmed_end = cur.trim_end();
+            let trailing = &cur[trimmed_end.len()..];
+            let mut fixed = String::with_capacity(cur.len() + 2);
+            fixed.push_str(trimmed_end);
+            fixed.push_str("**");
+            fixed.push_str(trailing);
+            cur = fixed;
+        }
+        out.push(cur);
+    }
+    out
+}
+
+fn exact_bold_run_count(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            let run_end = (i..chars.len())
+                .find(|&j| chars[j] != '*')
+                .unwrap_or(chars.len());
+            if run_end - i == 2 {
+                count += 1;
+            }
+            i = run_end;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 /// Split plain text into complete sentences without ever cutting mid-sentence.
 fn split_sentences(text: &str) -> Vec<String> {
-    let (sentences, _) = split_normalized_sentences(&strip_md_markers(text));
+    let (sentences, _) = split_normalized_sentences(&strip_md_keep_bold(text));
     sentences
 }
 
@@ -278,7 +350,8 @@ fn split_normalized_sentences(text: &str) -> (Vec<String>, String) {
         let ch = chars[i];
         if matches!(ch, '.' | '!' | '?' | '…') {
             let mut end = i + 1;
-            while end < chars.len() && matches!(chars[end], '.' | '!' | '?' | '…' | '»' | '"') {
+            while end < chars.len() && matches!(chars[end], '.' | '!' | '?' | '…' | '»' | '"' | '*')
+            {
                 end += 1;
             }
             let at_boundary = end >= chars.len() || chars[end].is_whitespace();
@@ -298,7 +371,19 @@ fn split_normalized_sentences(text: &str) -> (Vec<String>, String) {
         }
         i += 1;
     }
-    (sentences, chars[start..].iter().collect())
+    let tail: String = chars[start..].iter().collect();
+    let has_tail = !tail.trim().is_empty();
+    let mut pieces = sentences;
+    if has_tail {
+        pieces.push(tail);
+    }
+    let mut pieces = rebalance_bold_spans(&pieces);
+    let tail_out = if has_tail {
+        pieces.pop().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (pieces, tail_out)
 }
 
 /// Pick leading complete sentences fitting `max_words`.
@@ -321,7 +406,12 @@ fn select_sentences(sentences: &[String], max_words: usize) -> Vec<String> {
 }
 
 fn is_non_quoted_question(sentence: &str) -> bool {
-    !sentence.contains('«') && sentence.trim_end().ends_with('?')
+    !sentence.contains('«')
+        && sentence
+            .trim_end()
+            .trim_end_matches(['*', '»', '"', ')'])
+            .trim_end()
+            .ends_with('?')
 }
 
 fn clamp_chars_ellipsis(input: &str, max_chars: usize) -> String {
@@ -346,7 +436,7 @@ fn clamp_chars_ellipsis(input: &str, max_chars: usize) -> String {
 fn short_question_if_fits(sentence: &str) -> Option<String> {
     let words = count_prose_words(sentence);
     if (1..=MAX_QUESTION_WORDS).contains(&words) && is_non_quoted_question(sentence) {
-        Some(sentence.to_owned())
+        Some(strip_md_markers(sentence))
     } else {
         None
     }
@@ -426,40 +516,175 @@ fn fallback_prose_from_facts(kind: ShortPostKind, changes: &[String], rolls: &[S
 }
 
 fn build_journal_html(rolls: &[String], changes: &[String]) -> String {
-    let suffix = "\n<i>Остальные расчеты в кнопке «Подробности».</i>";
-    let mut out = String::from("<b>Журнал хода</b>");
+    let suffix = "<i>Остальные расчеты в кнопке «Подробности».</i>";
+    let mut blocks: Vec<String> = vec!["<b>Журнал хода</b>".to_owned()];
     let mut truncated = false;
+    let reserve = 2 + utf16_len(suffix);
+    let total = |blocks: &[String]| -> usize {
+        blocks.iter().map(|b| utf16_len(b.as_str())).sum::<usize>()
+            + blocks.len().saturating_sub(1) * 2
+    };
+
     if !rolls.is_empty() {
-        out.push_str("\n<b>Броски</b>");
+        let mut lines = vec![String::from("<b>Броски</b>")];
         for roll in rolls {
-            let line = format!("\n• <code>{}</code>", escape_html(roll));
-            if utf16_len(&out) + utf16_len(&line) + utf16_len(suffix) > MAX_JOURNAL_UTF16 {
+            let line = format!("• <code>{}</code>", escape_html(roll));
+            let mut candidate = lines.clone();
+            candidate.push(line);
+            let mut probe = blocks.clone();
+            probe.push(candidate.join("\n"));
+            if total(&probe) + reserve <= MAX_JOURNAL_UTF16 {
+                lines = candidate;
+            } else {
                 truncated = true;
                 break;
             }
-            out.push_str(&line);
+        }
+        if lines.len() > 1 {
+            blocks.push(lines.join("\n"));
         }
     }
+
     if !truncated && !changes.is_empty() {
-        let header = "\n<b>Изменения</b>";
-        if utf16_len(&out) + utf16_len(header) + utf16_len(suffix) <= MAX_JOURNAL_UTF16 {
-            out.push_str(header);
-            for change in changes {
-                let line = format!("\n• {}", escape_html(change));
-                if utf16_len(&out) + utf16_len(&line) + utf16_len(suffix) > MAX_JOURNAL_UTF16 {
-                    truncated = true;
-                    break;
-                }
-                out.push_str(&line);
+        let mut lines = vec![String::from("<b>Изменения</b>")];
+        for change in changes {
+            let line = format!("• {}", escape_html(change));
+            let mut candidate = lines.clone();
+            candidate.push(line);
+            let mut probe = blocks.clone();
+            probe.push(candidate.join("\n"));
+            if total(&probe) + reserve <= MAX_JOURNAL_UTF16 {
+                lines = candidate;
+            } else {
+                truncated = true;
+                break;
             }
-        } else {
-            truncated = true;
+        }
+        if lines.len() > 1 {
+            blocks.push(lines.join("\n"));
         }
     }
+
     if truncated {
-        out.push_str(suffix);
+        blocks.push(suffix.to_owned());
+    }
+    blocks.join("\n\n")
+}
+
+/// Render prose into Telegram HTML: escape `&`, `<`, `>` first via `escape_html`,
+/// then convert only valid non-empty paired `**...**` spans into `<b>...</b>`.
+/// A span is valid when its inner slice has at least one non-whitespace char,
+/// does not start or end with whitespace, and contains no `'\n'`. Unmatched `**`,
+/// empty `****`, whitespace-padded `2 ** 3`, and single `*` stay literal
+/// asterisks with balanced valid HTML. An asterisk run whose length is not
+/// exactly two is emitted as one literal run, so a trailing pair inside
+/// `****текст**` never pairs with a later `**`.
+fn render_prose_html(text: &str) -> String {
+    let escaped = escape_html(&normalize_ru_text(text));
+    let chars: Vec<char> = escaped.chars().collect();
+    let mut out = String::with_capacity(escaped.len() + 8);
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '*' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let run_end = (i..chars.len())
+            .find(|&j| chars[j] != '*')
+            .unwrap_or(chars.len());
+        let run_len = run_end - i;
+        if run_len != 2 {
+            out.extend(&chars[i..run_end]);
+            i = run_end;
+            continue;
+        }
+        if let Some(close) = next_double_star(&chars, i + 2) {
+            let inner: String = chars[i + 2..close].iter().collect();
+            out.push_str("<b>");
+            out.push_str(&inner);
+            out.push_str("</b>");
+            i = close + 2;
+        } else {
+            out.push_str("**");
+            i += 2;
+        }
     }
     out
+}
+
+/// Find the first valid closing `**` run at or after `from`.
+fn next_double_star(chars: &[char], from: usize) -> Option<usize> {
+    (from..chars.len().saturating_sub(1)).find(|&j| {
+        let exact_run = chars[j] == '*'
+            && chars[j + 1] == '*'
+            && chars[j - 1] != '*'
+            && chars.get(j + 2) != Some(&'*');
+        if !exact_run || chars[j - 1].is_whitespace() {
+            return false;
+        }
+        let inner: String = chars[from..j].iter().copied().collect();
+        is_valid_bold_span(&inner)
+    })
+}
+
+fn is_valid_bold_span(inner: &str) -> bool {
+    let first_is_ws = inner.chars().next().is_some_and(char::is_whitespace);
+    let last_is_ws = inner.chars().next_back().is_some_and(char::is_whitespace);
+    inner.chars().any(|c| !c.is_whitespace())
+        && !first_is_ws
+        && !last_is_ws
+        && !inner.contains('\n')
+}
+
+/// Assemble short post HTML from non-empty blocks only, joined with `\n\n`.
+fn assemble_html_with_spoiler(
+    heading: &str,
+    prose: &str,
+    spoiler_prose: Option<&str>,
+    detail_lines: &[String],
+    footer_lines: &[String],
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+
+    let heading = heading.trim();
+    if !heading.is_empty() {
+        blocks.push(heading.to_owned());
+    }
+
+    let prose_html = render_prose_html(prose.trim());
+    if !prose_html.is_empty() {
+        blocks.push(prose_html);
+    }
+
+    if let Some(sp) = spoiler_prose {
+        let sp_html = render_prose_html(sp.trim());
+        if !sp_html.is_empty() {
+            blocks.push(format!("<tg-spoiler>{sp_html}</tg-spoiler>"));
+        }
+    }
+
+    let details: Vec<String> = detail_lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !details.is_empty() {
+        blocks.push(details.join("\n"));
+    }
+
+    let footer: Vec<String> = footer_lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !footer.is_empty() {
+        blocks.push(footer.join("\n"));
+    }
+
+    blocks.join("\n\n")
 }
 
 fn assemble_html(
@@ -468,17 +693,7 @@ fn assemble_html(
     detail_lines: &[String],
     footer_lines: &[String],
 ) -> String {
-    let mut parts = vec![heading.to_owned()];
-    if !prose.trim().is_empty() {
-        parts.push(escape_html(prose.trim()));
-    }
-    if !detail_lines.is_empty() {
-        parts.push(detail_lines.join("\n"));
-    }
-    if !footer_lines.is_empty() {
-        parts.push(footer_lines.join("\n"));
-    }
-    parts.join("\n")
+    assemble_html_with_spoiler(heading, prose, None, detail_lines, footer_lines)
 }
 
 const BUDGET_START_PROSE_CHARS: usize = 360;
@@ -536,7 +751,7 @@ pub(crate) fn opening_prose(player_intro: &str) -> (String, String) {
         );
     }
     if kept.len() == 1 {
-        let collapsed = strip_md_markers(kept[0])
+        let collapsed = strip_md_keep_bold(kept[0])
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -564,7 +779,7 @@ pub(crate) fn opening_prose(player_intro: &str) -> (String, String) {
     } else {
         (kept[0], String::new(), false)
     };
-    let opening = strip_md_markers(opening_paragraph)
+    let opening = strip_md_keep_bold(opening_paragraph)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -665,7 +880,7 @@ pub fn render_short_start_with_tone(
         vec![format!("Режим: <i>{}</i>", escape_html(tone.label_ru()))]
     };
     let (opening, atmosphere) = opening_prose(player_intro);
-    let mut prose = strip_md_markers(&opening);
+    let prose = strip_md_keep_bold(&opening);
     let opening_ends_with_question = ends_with_question(&prose);
     let hint = if is_private {
         "Напишите действие."
@@ -691,21 +906,40 @@ pub fn render_short_start_with_tone(
         &normalize_ru_text(campaign_name),
         name_budget,
     ));
+    let mut spoiler: Option<String> = None;
     if !opening_ends_with_question {
-        for sentence in split_sentences(&atmosphere) {
-            let candidate = format!("{prose} {sentence}");
-            if !fits_opening(&candidate)
-                || count_visible_chars(&assemble_html(&heading, &candidate, &badge, &footer))
-                    > char_budget
+        let opening_words = count_prose_words(&prose);
+        let mut picked: Vec<String> = Vec::new();
+        let mut picked_words = 0usize;
+        for sentence in split_sentences(&atmosphere).into_iter().take(2) {
+            let words = count_prose_words(&sentence);
+            if words == 0 || opening_words + picked_words + words > BUDGET_START_WORDS {
+                break;
+            }
+            let mut candidate = picked.join(" ");
+            if !candidate.is_empty() {
+                candidate.push(' ');
+            }
+            candidate.push_str(&sentence);
+            let candidate_html =
+                assemble_html_with_spoiler(&heading, &prose, Some(&candidate), &badge, &footer);
+            if count_visible_chars(&candidate_html) > char_budget
+                || decode_visible_text(&candidate_html).encode_utf16().count() > 1024
+                || utf16_len(&candidate_html) > 4096
             {
                 break;
             }
-            prose = candidate;
+            picked_words += words;
+            picked.push(sentence);
+        }
+        if !picked.is_empty() {
+            spoiler = Some(picked.join(" "));
         }
     }
-    let main_html = assemble_html(&heading, &prose, &badge, &footer);
+    let main_html =
+        assemble_html_with_spoiler(&heading, &prose, spoiler.as_deref(), &badge, &footer);
     let visible_chars = count_visible_chars(&main_html);
-    let prose_words = count_prose_words(&prose);
+    let prose_words = count_prose_words(&prose) + spoiler.as_deref().map_or(0, count_prose_words);
     RenderedShortPost {
         kind,
         main_html,
@@ -894,18 +1128,58 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
         None
     };
 
-    let mut prose_sentences = select_sentences(&narration_sentences, word_budget);
-    let used_words: usize = prose_sentences.iter().map(|s| count_prose_words(s)).sum();
-    if res.public_story.is_none()
-        && kind == ShortPostKind::LocationEntry
-        && let Some(intro) = res.next_scene_intro.as_deref()
-        && let Some(first_intro) = split_sentences(intro).into_iter().next()
-    {
-        let w = count_prose_words(&first_intro);
-        if w > 0 && used_words + w <= word_budget {
-            prose_sentences.push(first_intro);
+    let mut prose_sentences = if res.public_story.is_none() && kind != ShortPostKind::Finale {
+        match kind {
+            ShortPostKind::LocationEntry => {
+                let intro_sentences = res
+                    .next_scene_intro
+                    .as_deref()
+                    .map(split_sentences)
+                    .unwrap_or_default();
+                let mut picked: Vec<String> = Vec::new();
+                if let (Some(first_n), Some(first_i)) =
+                    (narration_sentences.first(), intro_sentences.first())
+                {
+                    let nw = count_prose_words(first_n);
+                    let iw = count_prose_words(first_i);
+                    if nw > 0 && iw > 0 && nw + iw <= word_budget {
+                        picked.push(first_n.clone());
+                        picked.push(first_i.clone());
+                    }
+                }
+                if picked.is_empty() {
+                    let mut used = 0usize;
+                    for sentence in narration_sentences.iter().chain(intro_sentences.iter()) {
+                        if picked.len() >= 2 {
+                            break;
+                        }
+                        let w = count_prose_words(sentence);
+                        if w == 0 || used + w > word_budget {
+                            continue;
+                        }
+                        picked.push(sentence.clone());
+                        used += w;
+                    }
+                }
+                picked
+            }
+            ShortPostKind::TurnOutcome
+            | ShortPostKind::UrgentCombat
+            | ShortPostKind::Vote
+            | ShortPostKind::Pause
+            | ShortPostKind::Reward
+            | ShortPostKind::Twist
+            | ShortPostKind::Rest => select_sentences(&narration_sentences, word_budget)
+                .into_iter()
+                .take(2)
+                .collect(),
+            ShortPostKind::Start | ShortPostKind::Finale => {
+                select_sentences(&narration_sentences, word_budget)
+            }
         }
-    }
+    } else {
+        select_sentences(&narration_sentences, word_budget)
+    };
     if prose_sentences.is_empty() {
         prose_sentences.push(fallback_prose_from_facts(
             kind,
@@ -1055,49 +1329,100 @@ pub fn details_button(record_id: &str) -> InlineKeyboardButton {
 
 /// Split a `PublicTurnRecord` into bounded HTML pages (`<= 1800` visible chars each).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn render_turn_details_pages(record: &PublicTurnRecord) -> Vec<String> {
-    let mut blocks: Vec<String> = Vec::new();
+    enum DetailsSection {
+        Prose { header: String, body: String },
+        Structured { body: String },
+    }
+
+    let mut sections: Vec<DetailsSection> = Vec::new();
     let narration = normalize_ru_text(&record.public_narration);
     if !narration.is_empty() {
         for para in narration.split("\n\n") {
             let trimmed = para.trim();
             if !trimmed.is_empty() {
-                blocks.push(escape_html(trimmed));
+                sections.push(DetailsSection::Prose {
+                    header: String::new(),
+                    body: trimmed.to_owned(),
+                });
             }
         }
     }
     if let Some(intro) = record.next_scene_intro.as_deref() {
         let cleaned = normalize_ru_text(intro);
         if !cleaned.is_empty() {
-            blocks.push(format!("<b>Новая сцена</b>\n{}", escape_html(&cleaned)));
+            sections.push(DetailsSection::Prose {
+                header: "<b>Новая сцена</b>".to_owned(),
+                body: cleaned,
+            });
         }
     }
-    if !record.roll_summaries.is_empty() {
-        blocks.push("<b>Расчеты и броски</b>".to_owned());
-        for roll in &record.roll_summaries {
-            blocks.push(format!(
-                "• <code>{}</code>",
-                escape_html(&compact_roll_line(roll))
-            ));
+    let content_limit = DETAILS_PAGE_MAX_CHARS.saturating_sub(80);
+    let mut roll_lines: Vec<String> = Vec::new();
+    for raw in &record.roll_summaries {
+        let line = compact_roll_line(raw);
+        if line.is_empty() {
+            continue;
         }
+        roll_lines.extend(split_oversized_line(
+            &line,
+            |l| format!("• <code>{}</code>", escape_html(l)),
+            content_limit,
+        ));
     }
-    if !record.state_changes.is_empty() {
-        blocks.push("<b>Расход и изменения</b>".to_owned());
-        for change in &record.state_changes {
-            blocks.push(format!("• {}", escape_html(&normalize_ru_text(change))));
+    if !roll_lines.is_empty() {
+        let mut section = "<b>Расчеты и броски</b>".to_owned();
+        for line in &roll_lines {
+            section.push('\n');
+            section.push_str(line);
         }
+        sections.push(DetailsSection::Structured { body: section });
     }
-    if blocks.is_empty() {
-        blocks.push("Для этого хода подробных записей нет.".to_owned());
+    let mut change_lines: Vec<String> = Vec::new();
+    for raw in &record.state_changes {
+        let line = normalize_ru_text(raw);
+        if line.is_empty() {
+            continue;
+        }
+        change_lines.extend(split_oversized_line(
+            &line,
+            |c| format!("• {}", escape_html(c)),
+            content_limit,
+        ));
+    }
+    if !change_lines.is_empty() {
+        let mut section = "<b>Расход и изменения</b>".to_owned();
+        for line in &change_lines {
+            section.push('\n');
+            section.push_str(line);
+        }
+        sections.push(DetailsSection::Structured { body: section });
+    }
+    if sections.is_empty() {
+        sections.push(DetailsSection::Structured {
+            body: "Для этого хода подробных записей нет.".to_owned(),
+        });
     }
 
     let mut body_chunks: Vec<String> = Vec::new();
     let mut current = String::new();
-    let content_limit = DETAILS_PAGE_MAX_CHARS.saturating_sub(80);
-    for block in blocks {
-        let block_parts = split_long_escaped_block(&block, content_limit);
+    for section in sections {
+        let block_parts: Vec<String> = match section {
+            DetailsSection::Prose { header, body } => {
+                let mut parts = split_long_escaped_block(&body, content_limit);
+                if !header.is_empty()
+                    && let Some(first) = parts.first_mut()
+                {
+                    let head = std::mem::take(first);
+                    *first = format!("{header}\n{head}");
+                }
+                parts
+            }
+            DetailsSection::Structured { body } => split_structured_section(&body, content_limit),
+        };
         for part in block_parts {
-            let sep = if current.is_empty() { "" } else { "\n" };
+            let sep = if current.is_empty() { "" } else { "\n\n" };
             if !current.is_empty()
                 && count_visible_chars(&current) + sep.len() + count_visible_chars(&part)
                     > content_limit
@@ -1105,7 +1430,7 @@ pub fn render_turn_details_pages(record: &PublicTurnRecord) -> Vec<String> {
                 body_chunks.push(std::mem::take(&mut current));
             }
             if !current.is_empty() {
-                current.push('\n');
+                current.push_str("\n\n");
             }
             current.push_str(&part);
         }
@@ -1133,19 +1458,21 @@ pub fn render_turn_details_pages(record: &PublicTurnRecord) -> Vec<String> {
         .collect()
 }
 
-fn split_long_escaped_block(block: &str, max_visible: usize) -> Vec<String> {
-    if count_visible_chars(block) <= max_visible {
-        return vec![block.to_owned()];
+/// Split a RAW prose block into parts of at most `max_visible` visible chars each.
+/// The RAW text is split BEFORE `render_prose_html`, so a part can never cut
+/// inside `<b>...</b>` or an HTML entity.
+fn split_long_escaped_block(raw: &str, max_visible: usize) -> Vec<String> {
+    let rendered = render_prose_html(raw);
+    if count_visible_chars(&rendered) <= max_visible {
+        return vec![rendered];
     }
-    // Avoid splitting inside HTML tags by working on decoded text when oversized.
-    let plain = decode_visible_text(block);
-    let mut out = Vec::new();
+    let mut chunks: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for word in plain.split_whitespace() {
+    for word in raw.split_whitespace() {
         let extra = usize::from(!cur.is_empty());
         if !cur.is_empty() && cur.chars().count() + extra + word.chars().count() > max_visible {
-            out.push(escape_html(&cur));
-            cur.clear();
+            chunks.push(cur);
+            cur = String::new();
         }
         if !cur.is_empty() {
             cur.push(' ');
@@ -1153,7 +1480,85 @@ fn split_long_escaped_block(block: &str, max_visible: usize) -> Vec<String> {
         cur.push_str(word);
     }
     if !cur.is_empty() {
-        out.push(escape_html(&cur));
+        chunks.push(cur);
+    }
+    rebalance_bold_spans(&chunks)
+        .into_iter()
+        .map(|chunk| render_prose_html(&chunk))
+        .collect()
+}
+
+/// Word-wrap an oversized structured line so each wrapped piece stays within `max_visible`.
+fn split_oversized_line(
+    text: &str,
+    wrap: impl Fn(&str) -> String,
+    max_visible: usize,
+) -> Vec<String> {
+    let single = wrap(text);
+    if count_visible_chars(&single) <= max_visible {
+        return vec![single];
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if count_visible_chars(&wrap(word)) > max_visible {
+            if !cur.is_empty() {
+                parts.push(wrap(&cur));
+                cur.clear();
+            }
+            let mut chunk = String::new();
+            for ch in word.chars() {
+                let probe = format!("{chunk}{ch}");
+                if !chunk.is_empty() && count_visible_chars(&wrap(&probe)) > max_visible {
+                    parts.push(wrap(&chunk));
+                    chunk = ch.to_string();
+                } else {
+                    chunk = probe;
+                }
+            }
+            if !chunk.is_empty() {
+                cur = chunk;
+            }
+            continue;
+        }
+        let probe = if cur.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && count_visible_chars(&wrap(&probe)) > max_visible {
+            parts.push(wrap(&cur));
+            word.clone_into(&mut cur);
+        } else {
+            cur = probe;
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(wrap(&cur));
+    }
+    parts
+}
+
+/// Split a pre-rendered structured section on atomic line boundaries.
+fn split_structured_section(body: &str, max_visible: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in body.split('\n') {
+        if cur.is_empty() {
+            cur.push_str(line);
+        } else if count_visible_chars(&cur) + 1 + count_visible_chars(line) <= max_visible {
+            cur.push('\n');
+            cur.push_str(line);
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur.push_str(line);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(body.to_owned());
     }
     out
 }
@@ -1486,6 +1891,305 @@ pub async fn handle_details_callback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opus_72_regressions_bold_sentences_questions_splits_and_resolution_blanks() {
+        // F1: terminal punctuation inside bold splits cleanly.
+        let (sentences, tail) = split_normalized_sentences("**Мост рухнул.** Огр ревет.");
+        assert_eq!(sentences, vec!["**Мост рухнул.**", "Огр ревет."]);
+        assert_eq!(tail, "");
+        let (sentences, tail) = split_normalized_sentences("Торин **падает.** Огр ревет.");
+        assert_eq!(sentences, vec!["Торин **падает.**", "Огр ревет."]);
+        assert_eq!(tail, "");
+
+        // F2: bold questions are detected and stripped of `**` in footer.
+        assert!(is_non_quoted_question("Финна вытащить?**"));
+        assert!(is_non_quoted_question("**Вы удержите ее?**"));
+        assert!(!is_non_quoted_question("«Что делаем?»"));
+        assert_eq!(
+            short_question_if_fits("Чем **быстро** вытащите Финна?"),
+            Some("Чем быстро вытащите Финна?".to_owned())
+        );
+
+        let mut q_res = base_resolution();
+        q_res.public_story = None;
+        q_res.narration = "Дверь трещит. **Чем быстро вытащите Финна?**".to_owned();
+        let q_post = render_short_resolution(&q_res, false);
+        assert_eq!(q_post.main_html.matches('?').count(), 1);
+        assert!(
+            q_post
+                .main_html
+                .contains("<b>Чем быстро вытащите Финна?</b>")
+        );
+        assert!(!q_post.main_html.contains("**"));
+
+        // F3 & F7: bold spans crossing sentence or Details chunk cuts stay balanced.
+        let (sentences, tail) =
+            split_normalized_sentences("**Дверь трещит. Огр ревет. Торин падает**");
+        assert_eq!(sentences, vec!["**Дверь трещит.**", "**Огр ревет.**"]);
+        assert_eq!(tail, "**Торин падает**");
+
+        let parts = split_long_escaped_block("**А Б В Г** Д Е Ж З И К Л М Н О П", 10);
+        assert!(parts.len() >= 2);
+        for part in &parts {
+            assert_eq!(part.matches("<b>").count(), part.matches("</b>").count());
+            assert!(!part.contains("**"), "leaked bold marker in {part:?}");
+        }
+
+        // F5: oversized structured lines wrap inside max_visible.
+        let long_line =
+            "Торин бросок атаки на огра с бонусом и кучей слов чтобы линия точно была длинной";
+        let lines = split_oversized_line(long_line, |c| format!("• {}", escape_html(c)), 30);
+        assert!(lines.len() >= 2);
+        for line in &lines {
+            assert!(count_visible_chars(line) <= 30, "{line:?}");
+        }
+
+        // F8: em-dash right before closing bold does not insert a trailing space.
+        assert_eq!(
+            normalize_ru_text("**Итог \u{2014}** текст"),
+            "**Итог,** текст"
+        );
+        assert_eq!(normalize_ru_text("слово\u{2014}слово"), "слово, слово");
+        assert_eq!(normalize_ru_text("слово \u{2014} слово"), "слово, слово");
+
+        // F6: format_resolution_chunks collapses blank runs left by stripped `---`/`***`.
+        let mut full_res = base_resolution();
+        full_res.narration = "A\n\n---\n\nB".to_owned();
+        let chunks = crate::render::format_resolution_chunks(&full_res, false);
+        assert_ne!(chunks.len(), 0);
+        for chunk in &chunks {
+            assert!(!chunk.contains("\n\n\n"), "{chunk:?}");
+            assert!(!chunk.starts_with('\n'), "{chunk:?}");
+        }
+        assert_clean_ru_typography(&chunks.join("\n"));
+    }
+    #[test]
+    fn journal_html_separates_blocks_with_exact_blank_lines() {
+        let rolls = vec!["d20: 17".to_string(), "d20: 4".to_string()];
+        let changes = vec!["HP: -3".to_string(), "Факелы: -1".to_string()];
+        let html = build_journal_html(&rolls, &changes);
+        assert!(!html.contains("\n\n\n"));
+        assert!(!html.starts_with('\n') && !html.ends_with('\n'));
+        assert!(html.contains("\n\n"));
+
+        let empty = build_journal_html(&[], &[]);
+        assert!(!empty.contains("<b>Броски</b>"));
+        assert!(!empty.contains("<b>Изменения</b>"));
+
+        let huge = vec!["x".repeat(4096)];
+        let truncated = build_journal_html(&huge, &changes);
+        assert!(truncated.contains("\n\n<i>"));
+        assert!(!truncated.contains("\n\n\n"));
+        assert!(!truncated.contains("<b>Броски</b>"));
+
+        let record = PublicTurnRecord {
+            id: "turn-7".to_string(),
+            campaign_id: CampaignId("camp-1".into()),
+            turn_number: 7,
+            public_narration: "Первый абзац.\n\nВторой абзац.".to_string(),
+            next_scene_intro: Some("Новая сцена начинается.".to_string()),
+            roll_summaries: vec!["d20: 15".to_string()],
+            state_changes: vec!["HP: -2".to_string()],
+            is_campaign_finished: false,
+            created_at_ms: 1_000,
+        };
+        let pages = render_turn_details_pages(&record);
+        assert_ne!(pages.len(), 0);
+        for page in &pages {
+            assert!(!page.contains("\n\n\n"));
+            assert!(!page.starts_with('\n') && !page.ends_with('\n'));
+            assert_clean_ru_typography(page);
+        }
+
+        let bare = PublicTurnRecord {
+            id: "turn-8".to_string(),
+            campaign_id: CampaignId("camp-1".into()),
+            turn_number: 8,
+            public_narration: String::new(),
+            next_scene_intro: None,
+            roll_summaries: vec![],
+            state_changes: vec![],
+            is_campaign_finished: false,
+            created_at_ms: 1_000,
+        };
+        for page in render_turn_details_pages(&bare) {
+            assert!(!page.contains("<b>Расчеты и броски</b>"));
+            assert!(!page.contains("<b>Расход и изменения</b>"));
+            assert!(!page.contains("<b>Новая сцена</b>"));
+        }
+        assert_clean_ru_typography(&html);
+    }
+
+    #[test]
+    fn paired_bold_renders_safely_and_single_asterisks_stay_literal() {
+        assert_eq!(render_prose_html("**Торин**"), "<b>Торин</b>");
+        let escaped = render_prose_html("**<script>&x**");
+        assert_eq!(escaped, "<b>&lt;script&gt;&amp;x</b>");
+        assert_eq!(render_prose_html("a < b & c"), "a &lt; b &amp; c");
+        assert_eq!(render_prose_html("**открытый"), "**открытый");
+        assert_eq!(render_prose_html("****"), "****");
+        assert_eq!(render_prose_html("2 ** 3"), "2 ** 3");
+        assert_eq!(render_prose_html("****текст**"), "****текст**");
+        assert_eq!(
+            render_prose_html("**формула 2 ** 3 работает**"),
+            "<b>формула 2 ** 3 работает</b>"
+        );
+        for single in ["*", "*примечание", "2 * 3"] {
+            let out = render_prose_html(single);
+            assert_eq!(out, single);
+            assert_eq!(out.matches("<b>").count(), out.matches("</b>").count());
+        }
+        let long = format!("{} **Важный** финал", "слово ".repeat(900));
+        let clamped = render_prose_html(&long);
+        assert_eq!(
+            clamped.matches("<b>").count(),
+            clamped.matches("</b>").count()
+        );
+
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+        assert_eq!(crate::render::convert_markers("****"), "****");
+        assert_eq!(crate::render::convert_markers("2 ** 3"), "2 ** 3");
+        assert_eq!(crate::render::convert_markers("******"), "******");
+        assert_eq!(
+            crate::render::convert_markers("**жирный**"),
+            "<b>жирный</b>"
+        );
+        assert_eq!(
+            crate::render::convert_markers("***акцент***"),
+            "<b><i>акцент</i></b>"
+        );
+        let padded = chars("**TORIN**");
+        assert!(crate::render::find_marker_close(&padded, 2, 2).is_some());
+        let spaced = chars("** TORIN **");
+        assert!(crate::render::find_marker_close(&spaced, 2, 2).is_none());
+        let empty_span = chars("****");
+        assert!(crate::render::find_marker_close(&empty_span, 2, 2).is_none());
+    }
+
+    #[test]
+    fn lead_sentences_stay_short_and_full_narration_lives_in_details() {
+        let mut res = base_resolution();
+        res.public_story = None;
+        res.narration =
+            "Первый удар. Второй блок. Третий размен. Четвертый шаг. Пятый итог.".to_string();
+        let post = render_short_resolution(&res, false);
+        let lead = post.main_html.split("\n\n").nth(1).unwrap();
+        let lead_sentences = split_sentences(&decode_visible_text(lead));
+        assert!(lead_sentences.len() <= 2, "{lead}");
+        let record = PublicTurnRecord {
+            id: "turn-9".to_string(),
+            campaign_id: CampaignId("camp-1".into()),
+            turn_number: 9,
+            public_narration: res.narration.clone(),
+            next_scene_intro: None,
+            roll_summaries: vec![],
+            state_changes: vec![],
+            is_campaign_finished: false,
+            created_at_ms: 1_000,
+        };
+        let full = render_turn_details_pages(&record).join("\n\n");
+        for sentence in split_sentences(&res.narration) {
+            assert!(full.contains(&sentence), "{sentence}");
+        }
+        assert_clean_ru_typography(&post.main_html);
+
+        let mut fin = base_resolution();
+        fin.public_story = None;
+        fin.is_campaign_finished = true;
+        fin.next_window = None;
+        fin.narration =
+            "Первый удар. Второй блок. Третий размен. Четвертый шаг. Пятый итог.".to_string();
+        let fin_post = render_short_resolution(&fin, false);
+        let fin_lead = fin_post.main_html.split("\n\n").nth(1).unwrap();
+        let fin_sentences = split_sentences(&decode_visible_text(fin_lead));
+        assert!(fin_sentences.len() > 2, "{fin_lead}");
+        let fin_words: usize = fin_sentences.iter().map(|s| count_prose_words(s)).sum();
+        assert!(fin_words <= 60, "{fin_words}");
+
+        let mut loc = base_resolution();
+        loc.public_story = None;
+        loc.next_scene_intro = Some("Ворота отворились. Двор пуст.".to_string());
+        loc.narration = "Отряд входит во двор. Туман густой. Факелы едва горят.".to_string();
+        let loc_post = render_short_resolution(&loc, false);
+        let loc_lead = decode_visible_text(loc_post.main_html.split("\n\n").nth(1).unwrap());
+        let loc_sentences = split_sentences(&loc_lead);
+        assert_eq!(loc_sentences.len(), 2, "{loc_lead}");
+        assert!(loc_sentences[0].contains("Отряд входит во двор."));
+        assert!(loc_sentences[1].contains("Ворота отворились."));
+        assert!(loc_post.prose_words <= loc_post.kind.prose_word_budget());
+        assert_clean_ru_typography(&loc_post.main_html);
+
+        let raw_long = format!("{} <tag> & хвост", "слово ".repeat(200));
+        let parts = split_long_escaped_block(&raw_long, 120);
+        assert!(parts.len() > 1);
+        let decoded_parts = parts
+            .iter()
+            .map(|p| decode_visible_text(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(decoded_parts.contains('<'));
+        assert!(decoded_parts.contains('>'));
+    }
+
+    #[test]
+    fn start_spoiler_holds_one_or_two_atmosphere_sentences_and_counts_into_budgets() {
+        let intro = "Крепость молчит. Ветер скрипит по ставням.\n\nВнизу движутся тени. Где-то лает собака.";
+        let post = render_short_start_with_tone(
+            "Крепость",
+            intro,
+            1_766_258_400_000,
+            false,
+            CampaignTone::Grim,
+        );
+        let html = &post.main_html;
+        let spoiler_at = html.find("<tg-spoiler>").expect("спойлер");
+        let close_at = html.find("</tg-spoiler>").expect("закрытие спойлера");
+        let badge_at = html.find("Режим:").expect("бейдж режима");
+        assert!(spoiler_at < badge_at);
+        assert!(close_at < badge_at);
+        let inner = &html[spoiler_at + "<tg-spoiler>".len()..close_at];
+        let inner_sentences = split_sentences(&decode_visible_text(inner));
+        assert!((1..=2).contains(&inner_sentences.len()), "{inner}");
+        assert!(
+            post.prose_words
+                >= inner_sentences
+                    .iter()
+                    .map(|s| count_prose_words(s))
+                    .sum::<usize>()
+        );
+        assert_eq!(post.visible_chars, count_visible_chars(html));
+        assert!(!html.contains("\n\n\n"));
+        assert_clean_ru_typography(html);
+    }
+
+    #[test]
+    fn illustrated_captions_preserve_markup_and_utf16_limits() {
+        let intro = "**Крепость** молчит. Ветер скрипит по ставням.\n\nВнизу движутся тени. Где-то лает собака.";
+        let post = render_short_start_with_tone(
+            "Крепость",
+            intro,
+            1_766_258_400_000,
+            false,
+            CampaignTone::Grim,
+        );
+        let opening = post.opening_caption().expect("подпись открывающей сцены");
+        assert!(opening.contains("<b>Крепость</b>"));
+        assert!(opening.contains("\n\n"));
+        assert!(decode_visible_text(opening).encode_utf16().count() <= 1024);
+        assert!(utf16_len(opening) <= 4096);
+
+        let mut res = base_resolution();
+        res.public_story = None;
+        res.next_window = Some(sample_window(WindowKind::Vote, None));
+        res.narration = "**Новый двор** открывается. Туман стелется.".to_string();
+        let loc_post = render_short_resolution(&res, false);
+        let scene = loc_post.scene_caption().expect("подпись сцены отсутствует");
+        assert!(scene.contains("<b>Новый двор</b>"));
+        assert!(decode_visible_text(scene).encode_utf16().count() <= 1024);
+        assert!(utf16_len(scene) <= 4096);
+        assert_clean_ru_typography(scene);
+        assert_clean_ru_typography(opening);
+    }
     use super::*;
     use dnd_domain::model::CampaignId;
     use dnd_domain::window::{VoteOption, VoteWindowState, WindowId, WindowStatus};
