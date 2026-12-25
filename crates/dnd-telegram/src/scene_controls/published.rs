@@ -99,9 +99,11 @@ fn contextual_input(
     let mut input = scene_input_from_state(window, party);
     // Character inventories do not carry a public visibility flag or reliable charges.
     input.items.clear();
-    let enemies = projection
-        .filter(|p| p.current_scene_id == window.scene_id)
-        .map_or(scene.enemies.as_slice(), |p| p.active_enemies.as_slice());
+    let enemies = match projection {
+        Some(p) if p.current_scene_id == window.scene_id => p.active_enemies.as_slice(),
+        Some(_) => &[],
+        None => scene.enemies.as_slice(),
+    };
 
     if let Some((enemy, tel)) = enemies
         .iter()
@@ -110,7 +112,7 @@ fn contextual_input(
     {
         input.urgent_defense_action = Some(SceneAction {
             id: "dodge_tel".into(),
-            label: format!("Уйти от «{}»", tel.name),
+            label: "Уклониться от удара".into(),
             category: SceneActionCategory::Rescue,
             effect_tag: "urgent_dodge".into(),
             source_id: format!("tel:{}", enemy.id),
@@ -131,7 +133,7 @@ fn contextual_input(
                 skill: None,
                 is_save: true,
                 adaptive_attack: false,
-                dc: tel.save_dc.clamp(8, 19),
+                dc: tel.save_dc,
                 check_label: "Спасбросок".into(),
                 failure_cost: format!("полный удар «{}»", tel.name),
             }),
@@ -312,13 +314,22 @@ async fn load_input(
         .await
         .ok()?;
     let scene = graph.scenes.get(&SceneId(window.scene_id.clone()))?;
-    let projection = ctx
+    let projection = match ctx
         .coordinator
         .storage
         .get_campaign_projection(&window.campaign_id)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(proj) => proj,
+        Err(err) => {
+            tracing::warn!(
+                campaign_id = %window.campaign_id.0,
+                error = %err,
+                "failed to load campaign projection for scene buttons"
+            );
+            return None;
+        }
+    };
     Some(contextual_input(window, party, scene, projection.as_ref()))
 }
 
@@ -471,6 +482,10 @@ pub(super) async fn handle_callback(
     data: &str,
     user: UserId,
 ) -> bool {
+    if data.starts_with("sa:s:") {
+        answer_toast(bot, ctx, q, "Эта карточка устарела.", false).await;
+        return true;
+    }
     let request = if let Some(token) = data.strip_prefix(MORE_PREFIX) {
         Some((token, None))
     } else {
@@ -729,7 +744,23 @@ async fn submit(
             answer_toast(bot, ctx, q, "Уже бросаем кубик…", false).await;
             return;
         }
+        Err(EngineError::InvalidToolArgs(msg)) => {
+            answer_toast(bot, ctx, q, &msg, true).await;
+            return;
+        }
+        Err(EngineError::NoOpenWindow) => {
+            answer_toast(bot, ctx, q, "Этот ход уже закрыт.", false).await;
+            return;
+        }
         Err(error) => {
+            answer_toast(
+                bot,
+                ctx,
+                q,
+                "Не удалось выполнить действие. Попробуйте еще раз.",
+                false,
+            )
+            .await;
             let _ = crate::bot::report_error_with_ctx(bot, target, ctx, error).await;
             return;
         }
@@ -847,7 +878,15 @@ async fn submit(
         "source=scene_button_one_tap",
     );
 
-    let _ = send_text_html_reply(bot, &ctx.metrics, target, &html, None, Some(reply)).await;
+    if let Err(err) =
+        send_text_html_reply(bot, &ctx.metrics, target, &html, None, Some(reply)).await
+    {
+        tracing::warn!(
+            campaign_id = %window.campaign_id.0,
+            error = %err,
+            "failed to send one-tap roll reply card"
+        );
+    }
     if outcome.ready_to_resolve {
         crate::delivery::spawn_window_resolution(
             bot.clone(),

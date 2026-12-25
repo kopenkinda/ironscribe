@@ -190,6 +190,17 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
             )
             .await
             .unwrap();
+        if chat_id > 0 {
+            api.ctx
+                .coordinator
+                .join_with_pregen(
+                    &campaign.id,
+                    UserId(11),
+                    dnd_rules::pregens::PregenArchetype::Fighter,
+                )
+                .await
+                .unwrap();
+        }
         crate::delivery::send_started_oneshot(
             &api.bot,
             target,
@@ -350,7 +361,7 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
         .into_iter()
         .find(|msg| !msg["reply_markup"].is_null())
         .unwrap();
-    let cover = find_button(&combat, "Ударить (Атаман)");
+    let cover = find_button(&combat, "Занять позицию");
     let clue = find_button(&combat, "Проверить улику");
     assert!(clue.len() <= 64);
     summary.entries[0].resolved = true;
@@ -469,10 +480,7 @@ async fn telegraphed_boss_attack_surfaces_urgent_dodge_button() {
         .iter()
         .map(|b| b.text.clone())
         .collect();
-    assert!(
-        first_row.iter().any(|t| t.contains("Уйти от")),
-        "{first_row:?}"
-    );
+    assert_eq!(first_row, ["Уклониться от удара"]);
     let second_row: Vec<String> = kb.inline_keyboard[1]
         .iter()
         .map(|b| b.text.clone())
