@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.1"
+version = "0.17.2"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -88,14 +88,14 @@ sentry = { version = "0.49", default-features = false, features = ["backtrace", 
 sentry-tracing = "0.49"
 
 # Internal workspace crates
-dnd-domain = { version = "0.17.1", path = "crates/dnd-domain" }
-dnd-rules = { version = "0.17.1", path = "crates/dnd-rules" }
-dnd-storage = { version = "0.17.1", path = "crates/dnd-storage" }
-dnd-ai = { version = "0.17.1", path = "crates/dnd-ai" }
-dnd-engine = { version = "0.17.1", path = "crates/dnd-engine" }
-dnd-map = { version = "0.17.1", path = "crates/dnd-map" }
-dnd-telemetry = { version = "0.17.1", path = "crates/dnd-telemetry" }
-dnd-telegram = { version = "0.17.1", path = "crates/dnd-telegram" }
+dnd-domain = { version = "0.17.2", path = "crates/dnd-domain" }
+dnd-rules = { version = "0.17.2", path = "crates/dnd-rules" }
+dnd-storage = { version = "0.17.2", path = "crates/dnd-storage" }
+dnd-ai = { version = "0.17.2", path = "crates/dnd-ai" }
+dnd-engine = { version = "0.17.2", path = "crates/dnd-engine" }
+dnd-map = { version = "0.17.2", path = "crates/dnd-map" }
+dnd-telemetry = { version = "0.17.2", path = "crates/dnd-telemetry" }
+dnd-telegram = { version = "0.17.2", path = "crates/dnd-telegram" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
