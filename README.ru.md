@@ -24,7 +24,7 @@ Ironscribe работает со включенным `Group Privacy` в Telegra
 - Опциональная поддержка Telegram Stars (`XTR` через `/donate`, `/paysupport`, `/terms`, админский `/refund`) и подключение своего API-ключа в личке `/byok` (шифрование `XChaCha20-Poly1305` с защитой от SSRF). Обе функции по умолчанию выключены.
 - Два бэкенда хранения (SQLite с двумя пулами WAL + FTS5 и PostgreSQL 19 с JSONB + GIN), плюс наблюдаемость из коробки (`/metrics` OpenMetrics с приватной воронкой `ironscribe_play_*`, панели Grafana для `p90`-задержек, `/healthz`, защищенный `/admin/stats`, OTLP-трейсы в Tempo, JSON-логи в Loki, GlitchTip/Sentry и готовые дашборды Grafana в `deploy/grafana/`).
 
-## Чего нет в v0.17.1
+## Чего нет в v0.17.2
 
 - Нет веб-интерфейса Telegram Mini App.
 - Нет распознавания голосовых сообщений.

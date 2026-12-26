@@ -6,7 +6,7 @@
 
 Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels. Original idea by Nikita Tarasov (e1ementar); landing design by Dmitrii Kopenkin (kopenkinda); contributors include Nikita Tarasov and Dmitrii Kopenkin.
 
-### Verified facts (v0.17.1, 2026-12-26)
+### Verified facts (v0.17.2, 2026-12-26)
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
@@ -24,7 +24,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players act by replying directly to scenes in groups (or in DMs) and see stakes before rolling, or tap a preset scene button for an instant roll. Paused members never stall the turn.
 
-### Non-goals in v0.17.1
+### Non-goals in v0.17.2
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.

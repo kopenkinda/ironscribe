@@ -24,7 +24,7 @@ Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely 
 - Optional disabled-by-default Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption with SSRF protection).
 - Dual storage backends for SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN), plus dual-stack observability (`/metrics` OpenMetrics with the privacy-safe `ironscribe_play_*` play funnel, Grafana panels for `p90` latency, `/healthz`, fail-closed `/admin/stats`, OTLP traces for Tempo, JSON logs for Loki, GlitchTip/Sentry, and Grafana dashboards in `deploy/grafana/`).
 
-## Non-goals in v0.17.1
+## Non-goals in v0.17.2
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.

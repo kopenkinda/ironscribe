@@ -4,6 +4,17 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.2] - 2026-12-26
+
+### Для пользователей
+
+- Увеличен запас времени на загрузку фоновых обложек сцен через медленные соединения, чтобы готовые иллюстрации не обрывались на середине передачи. Цветные кнопки действий сохраняют оформление после появления обложки, включая карточки наград.
+
+### Fixed
+
+- Raised `OpenAiCompatibleProvider` image generation and `b64_json` body-stream timeout (`IMAGE_REQUEST_TIMEOUT_SECS`) from `25s` to `65s` so ~2.5 MB image payloads streaming over edge proxies do not abort mid-body (#96).
+- Concrete fallback player-2 action and single clarifying-question follow-up in `crates/dnd-engine/examples/playtest.rs` for live generated playtests (#96).
+
 ## [0.17.1] - 2026-12-26
 
 ### Для пользователей
