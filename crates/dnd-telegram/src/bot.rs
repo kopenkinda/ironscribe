@@ -55,8 +55,8 @@ use crate::delivery::{
     spawn_window_resolution,
 };
 use crate::render::{
-    GENERATION_PROGRESS_QUIPS, GROUP_JOIN_WELCOME, INFO_RULES_CALLBACK, WELCOME_GROUP,
-    WELCOME_PRIVATE, archetype_label_ru, condition_label_ru, extract_natural_d20,
+    GENERATION_PROGRESS_QUIPS, GROUP_JOIN_WELCOME, INFO_NEW_PICKER_CALLBACK, INFO_RULES_CALLBACK,
+    WELCOME_GROUP, WELCOME_PRIVATE, archetype_label_ru, condition_label_ru, extract_natural_d20,
     format_billing_exhausted_html, format_generation_progress, format_hero_card, format_scoreboard,
     format_stakes_card, format_summary, format_waiting_summary, friendly_error_message,
     is_billing_exhausted_str, kind_label, pack_html_blocks, parse_join_archetype, rules_guide_html,
@@ -244,6 +244,7 @@ pub struct BotContext {
     pub rich_messages_enabled: bool,
     last_billing_alert_ms: AtomicU64,
     last_dead_outbox_alert_ms: AtomicU64,
+    join_prompt_last_ms: Mutex<HashMap<i64, u64>>,
 }
 
 impl BotContext {
@@ -269,6 +270,7 @@ impl BotContext {
             rich_messages_enabled: false,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
+            join_prompt_last_ms: Mutex::new(HashMap::new()),
         }
     }
 
@@ -860,6 +862,43 @@ pub(crate) async fn record_window_prompt_message(
 
 /// Shared group buttons use `UserId(0)` so any group member can click them.
 pub(crate) const SHARED_BUTTON_USER: UserId = UserId(0);
+pub(crate) const MAX_GROUP_PARTY_SIZE: usize = 6;
+const JOIN_PROMPT_COOLDOWN_MS: u64 = 45_000;
+
+pub(crate) async fn send_one_tap_join_prompt(
+    bot: &TgBot,
+    ctx: &BotContext,
+    target: ChatTarget,
+    campaign: &dnd_domain::model::Campaign,
+    now: u64,
+    reply_to: Option<MessageId>,
+) {
+    if campaign.members.len() >= MAX_GROUP_PARTY_SIZE {
+        return;
+    }
+    {
+        let mut last = ctx.join_prompt_last_ms.lock().await;
+        if let Some(&prev) = last.get(&target.chat_id.0)
+            && now.saturating_sub(prev) < JOIN_PROMPT_COOLDOWN_MS
+        {
+            return;
+        }
+        if last.len() >= 1024 {
+            last.clear();
+        }
+        last.insert(target.chat_id.0, now);
+    }
+    let expires_at = now.saturating_add(CALLBACK_TTL_MS);
+    let Ok(kb) = build_join_keyboard(ctx, &campaign.id, expires_at).await else {
+        return;
+    };
+    let text = "<b>Вы еще не в отряде.</b> Выберите героя одним нажатием, чтобы сразу вступить в текущий ход:";
+    if let Ok(sent) =
+        send_text_html_reply(bot, &ctx.metrics, target, text, Some(kb), reply_to).await
+    {
+        schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+    }
+}
 
 pub(crate) async fn build_join_keyboard(
     ctx: &BotContext,
@@ -2656,7 +2695,6 @@ async fn set_reaction_best_effort(
 }
 
 #[allow(clippy::too_many_lines)]
-#[tracing::instrument(skip_all, fields(chat_id = redact_chat_id_for_log(msg.chat.id.0), is_edit))]
 async fn handle_action_inner(
     bot: TgBot,
     msg: Message,
@@ -2728,8 +2766,24 @@ async fn handle_action_inner(
         return Ok(());
     }
 
-    if is_non_personal_group_sender(&msg) {
-        return reject_anonymous_player(&bot, target, &ctx).await;
+    let span = tracing::info_span!(
+        "handle_action",
+        chat_id = redact_chat_id_for_log(chat.0),
+        campaign_id = %campaign.id.0,
+        is_edit = is_edit,
+    );
+    let trimmed = trimmed.to_owned();
+    let storage = &ctx.coordinator.storage;
+    let ctx_ref = &ctx;
+    let msg_ref = &msg;
+    let chat_title_owned = chat_title.map(str::to_owned);
+    Box::pin(tracing::Instrument::instrument(async move {
+    let trimmed = trimmed.as_str();
+    let ctx = ctx_ref;
+    let msg = msg_ref;
+    let chat_title = chat_title_owned.as_deref();
+    if is_non_personal_group_sender(msg) {
+        return reject_anonymous_player(&bot, target, ctx).await;
     }
 
     if trimmed.chars().count() > MAX_ACTION_CHARS {
@@ -2740,11 +2794,22 @@ async fn handle_action_inner(
             "Заявка слишком длинная (максимум 1500 символов). Сократите описание действия и отправьте снова.",
         )
         .await?;
-        schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+        schedule_error_cleanup(&bot, ctx, chat, sent.id).await;
         return Ok(());
     }
 
     let open_window = storage.get_open_window(&campaign.id).await.ok().flatten();
+    if !is_private
+        && !campaign.members.contains_key(&user)
+        && open_window.as_ref().is_some_and(|w| {
+            w.status == dnd_domain::window::WindowStatus::Open && now < w.deadline_ms
+        })
+    {
+        if !is_edit {
+            send_one_tap_join_prompt(&bot, ctx, target, &campaign, now, Some(msg.id)).await;
+        }
+        return Ok(());
+    }
     if is_edit {
         let Some(ref open) = open_window else {
             return Ok(());
@@ -2799,7 +2864,7 @@ async fn handle_action_inner(
             "\n\nЧтобы походить в текущем ходе, ответьте реплаем на последнее сообщение мастера.",
         );
         let sent = send_text_html(&bot, &ctx.metrics, target, &notice, None).await?;
-        schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+        schedule_service_cleanup(&bot, ctx, chat, sent.id).await;
         return Ok(());
     }
 
@@ -2834,14 +2899,14 @@ async fn handle_action_inner(
                 set_reaction_best_effort(&bot, &ctx.metrics, chat, msg.id, None).await;
             }
             let sent = send_plain(&bot, &ctx.metrics, target, "Сейчас нет активного хода.").await?;
-            schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+            schedule_error_cleanup(&bot, ctx, chat, sent.id).await;
             return Ok(());
         }
         Err(err) => {
             if !is_edit {
                 set_reaction_best_effort(&bot, &ctx.metrics, chat, msg.id, Some("🤔")).await;
             }
-            return report_error_with_ctx(&bot, target, &ctx, err).await;
+            return report_error_with_ctx(&bot, target, ctx, err).await;
         }
     };
 
@@ -3040,6 +3105,8 @@ async fn handle_action_inner(
         .set_slot_stakes_message_id(&campaign.id, &window_id, user, i64::from(sent.id.0))
         .await;
     Ok(())
+    }, span))
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3170,9 +3237,14 @@ async fn handle_v012_callback(
         return Ok(());
     }
     if let Some(fmt_arg) = data.strip_prefix(CB_PREFIX_FORMAT) {
-        let _ = bot.answer_callback_query(q.id.clone()).send().await;
+        let _ = observe_tg(
+            &ctx.metrics,
+            "answerCallbackQuery",
+            bot.answer_callback_query(q.id.clone()).send(),
+        )
+        .await;
         if let Some(msg) = q.message.as_ref() {
-            let (c_mode, tone, theme_opt) = crate::v012::parse_format_callback(fmt_arg);
+            let (fmt_choice, tone, theme_opt) = crate::v012::parse_format_callback_choice(fmt_arg);
             let chat_id = msg.chat().id.0;
             let thread_id = msg
                 .regular_message()
@@ -3180,6 +3252,123 @@ async fn handle_v012_callback(
                 .map(|t| t.0.0);
             let is_private = chat_id > 0;
             let target = ChatTarget::from_db(chat_id, thread_id);
+            let is_picker_msg = msg
+                .regular_message()
+                .and_then(|m| m.text())
+                .is_some_and(|t| t.contains("Выберите формат"));
+            if let Ok(Some(prev)) = ctx.coordinator.storage.get_campaign_by_chat(chat_id).await
+                && let Ok(Some(open_window)) =
+                    ctx.coordinator.storage.get_open_window(&prev.id).await
+            {
+                if is_picker_msg {
+                    clear_inline_buttons(bot, &ctx.metrics, msg.chat().id, msg.id()).await;
+                }
+                let _ =
+                    send_active_oneshot(bot, target, ctx, &prev, &open_window, user, "", now_ms())
+                        .await;
+                return Ok(());
+            }
+            let c_mode = match fmt_choice {
+                crate::v012::FormatChoice::Starter => {
+                    let prev_unfinished =
+                        unfinished_paused_campaign_party(&ctx.coordinator.storage, chat_id).await;
+                    if !is_picker_msg && prev_unfinished.is_some() {
+                        let notice = format!(
+                            "В этом чате есть приостановленная партия. Продолжить ее можно командой /resume.\n\n{}",
+                            crate::v012::format_picker_text()
+                        );
+                        if let Ok(sent) = send_text_html(
+                            bot,
+                            &ctx.metrics,
+                            target,
+                            &notice,
+                            Some(crate::v012::adventure_format_keyboard_with_tone("", tone)),
+                        )
+                        .await
+                        {
+                            schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+                        }
+                        return Ok(());
+                    }
+                    let Some(_gen_guard) = ctx.try_begin_generation(chat_id) else {
+                        if let Ok(sent) = send_plain(
+                            bot,
+                            &ctx.metrics,
+                            target,
+                            "Приключение уже генерируется для этого чата, подождите несколько секунд.",
+                        )
+                        .await
+                        {
+                            schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+                        }
+                        return Ok(());
+                    };
+                    if is_picker_msg {
+                        clear_inline_buttons(bot, &ctx.metrics, msg.chat().id, msg.id()).await;
+                    }
+                    match Box::pin(ctx.coordinator.start_oneshot_with_length_and_tone(
+                        chat_id,
+                        thread_id,
+                        user,
+                        WindowPreset::Standard12h,
+                        OneshotMode::Starter,
+                        dnd_domain::model::CampaignMode::Oneshot,
+                        tone,
+                        now_ms(),
+                    ))
+                    .await
+                    {
+                        Ok((camp, win)) => {
+                            if let Some((prev_id, prev_party)) = prev_unfinished
+                                && prev_id != camp.id
+                            {
+                                crate::delivery::record_campaign_abandoned_once(
+                                    &ctx.coordinator.storage,
+                                    &ctx.metrics,
+                                    &prev_id,
+                                    prev_party,
+                                    dnd_telemetry::InputSourceLabel::Callback,
+                                )
+                                .await;
+                            }
+                            ctx.metrics.record_play_event(
+                                dnd_telemetry::GameModeLabel::D20,
+                                dnd_telemetry::PartySizeLabel::from_count(win.slots.len()),
+                                dnd_telemetry::InputSourceLabel::Callback,
+                                dnd_telemetry::PlayEventLabel::CampaignStarted,
+                            );
+                            let _ = send_started_oneshot(
+                                bot,
+                                target,
+                                ctx,
+                                &camp,
+                                &win,
+                                is_private,
+                                now_ms(),
+                            )
+                            .await;
+                        }
+                        Err(EngineError::ActiveOneshot { campaign, window }) => {
+                            let _ = send_active_oneshot(
+                                bot,
+                                target,
+                                ctx,
+                                &campaign,
+                                &window,
+                                user,
+                                "",
+                                now_ms(),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let _ = report_error_with_ctx(bot, target, ctx, err).await;
+                        }
+                    }
+                    return Ok(());
+                }
+                crate::v012::FormatChoice::Generated(m) => m,
+            };
             if let Err(reason) = crate::v012::check_generation_quota(
                 &ctx.coordinator.storage,
                 &ctx.monetization,
@@ -3193,15 +3382,21 @@ async fn handle_v012_callback(
                 return Ok(());
             }
             let Some(gen_guard) = ctx.try_begin_generation(chat_id) else {
-                let _ = send_plain(
+                if let Ok(sent) = send_plain(
                     bot,
                     &ctx.metrics,
                     target,
                     "Приключение уже генерируется для этого чата, подождите несколько секунд.",
                 )
-                .await;
+                .await
+                {
+                    schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+                }
                 return Ok(());
             };
+            if is_picker_msg {
+                clear_inline_buttons(bot, &ctx.metrics, msg.chat().id, msg.id()).await;
+            }
             let bg_bot = bot.clone();
             let bg_ctx = ctx.clone();
             let owned_theme = theme_opt.map(str::to_owned);
@@ -3245,7 +3440,7 @@ async fn handle_v012_callback(
                         bg_ctx.metrics.record_play_event(
                             dnd_telemetry::GameModeLabel::D20,
                             dnd_telemetry::PartySizeLabel::from_count(win.slots.len()),
-                            dnd_telemetry::InputSourceLabel::System,
+                            dnd_telemetry::InputSourceLabel::Callback,
                             dnd_telemetry::PlayEventLabel::CampaignStarted,
                         );
                         if bg_ctx.monetization.stars_payments_enabled
@@ -3274,6 +3469,19 @@ async fn handle_v012_callback(
                             &camp,
                             &win,
                             is_private,
+                            now_ms(),
+                        )
+                        .await;
+                    }
+                    Err(EngineError::ActiveOneshot { campaign, window }) => {
+                        let _ = send_active_oneshot(
+                            &bg_bot,
+                            target,
+                            &bg_ctx,
+                            &campaign,
+                            &window,
+                            user,
+                            "",
                             now_ms(),
                         )
                         .await;
@@ -3538,6 +3746,44 @@ async fn handle_ui_token_callback(
             )
             .await?;
             schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+        }
+        return Ok(());
+    }
+    if cancel_token.is_none() && token == INFO_NEW_PICKER_CALLBACK {
+        let _ = observe_tg(
+            &ctx.metrics,
+            "answerCallbackQuery",
+            bot.answer_callback_query(q.id.clone()).send(),
+        )
+        .await;
+        if let Some(msg) = q.message.as_ref() {
+            let target =
+                callback_target.unwrap_or_else(|| ChatTarget::from_db(msg.chat().id.0, None));
+            let storage = &ctx.coordinator.storage;
+            if let Ok(Some(prev)) = storage.get_campaign_by_chat(target.chat_id.0).await
+                && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
+            {
+                send_active_oneshot(bot, target, ctx, &prev, &open_window, user, "", now_ms())
+                    .await?;
+            } else {
+                send_text_html(
+                    bot,
+                    &ctx.metrics,
+                    target,
+                    crate::v012::format_picker_text(),
+                    Some(crate::v012::adventure_format_keyboard_with_tone(
+                        "",
+                        CampaignTone::Classic,
+                    )),
+                )
+                .await?;
+                ctx.metrics.record_play_event(
+                    dnd_telemetry::GameModeLabel::D20,
+                    dnd_telemetry::PartySizeLabel::Solo,
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::LobbyOpened,
+                );
+            }
         }
         return Ok(());
     }
@@ -4402,6 +4648,42 @@ fn handle_successful_payment(
     })
 }
 
+struct LoggingPollingErrorHandler {
+    metrics: Arc<Metrics>,
+}
+
+impl teloxide::error_handlers::ErrorHandler<teloxide::RequestError> for LoggingPollingErrorHandler {
+    fn handle_error(
+        self: Arc<Self>,
+        err: teloxide::RequestError,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let kind = classify_polling_error(&err);
+            let consecutive = self.metrics.record_polling_error();
+            tracing::warn!(
+                target: "ironscribe::tg",
+                event = "polling_error",
+                kind = kind,
+                consecutive = consecutive,
+                "Telegram polling error"
+            );
+        })
+    }
+}
+
+fn classify_polling_error(err: &teloxide::RequestError) -> &'static str {
+    match err {
+        teloxide::RequestError::RetryAfter(_) => "retry_after",
+        teloxide::RequestError::Api(_) => "api",
+        teloxide::RequestError::Network(net) if net.is_timeout() => "network_timeout",
+        teloxide::RequestError::Network(net) if net.is_connect() => "network_connect",
+        teloxide::RequestError::Network(_) => "network",
+        teloxide::RequestError::InvalidJson { .. } => "invalid_json",
+        teloxide::RequestError::Io(_) => "io",
+        teloxide::RequestError::MigrateToChatId(_) => "migrate_to_chat_id",
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
     {
@@ -4492,6 +4774,7 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
         .branch(Update::filter_edited_message().endpoint(handle_edited_action))
         .branch(Update::filter_callback_query().endpoint(handle_callback));
 
+    let polling_bot = bot.clone();
     let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![ctx.clone()])
         .build();
@@ -4510,7 +4793,14 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
     if cancel.is_cancelled() {
         tracing::info!("shutdown requested before Telegram dispatcher started");
     } else {
-        dispatcher.dispatch().await;
+        let poll_metrics = ctx.metrics.clone();
+        let listener = teloxide::update_listeners::polling_default(polling_bot).await;
+        let error_handler = LoggingPollingErrorHandler {
+            metrics: poll_metrics,
+        };
+        dispatcher
+            .dispatch_with_listener(listener, Arc::new(error_handler))
+            .await;
     }
     ctx.tasks.close_and_wait(Duration::from_secs(15)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), sweeper_handle).await;

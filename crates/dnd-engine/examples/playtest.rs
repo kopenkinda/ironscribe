@@ -192,6 +192,7 @@ async fn drive(
                     .generate_image(ImageGenRequest {
                         model: model.to_owned(),
                         prompt,
+                        chat_id: None,
                     })
                     .await
                 {

@@ -844,7 +844,11 @@ async fn run_live_cover(
     }
     let prompt = build_public_cover_prompt(&campaign_name, &public_text, is_milestone);
     match generator
-        .generate_image(ImageGenRequest { model, prompt })
+        .generate_image(ImageGenRequest {
+            model,
+            prompt,
+            chat_id: Some(chat_id.0),
+        })
         .await
     {
         Ok(img) => {

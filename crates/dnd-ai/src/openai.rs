@@ -738,6 +738,19 @@ fn normalize_reasoning_effort(raw: Option<&str>) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
 }
 
+fn model_supports_reasoning_effort(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    !(lower.contains("image")
+        || lower.contains("embedding")
+        || lower.contains("whisper")
+        || lower.contains("tts")
+        || lower.contains("gpt-4o")
+        || lower.contains("gpt-4-turbo")
+        || lower.contains("gpt-3.5")
+        || lower.contains("gemini-1.5")
+        || lower.contains("gemini-2.0-flash-lite"))
+}
+
 fn effective_max_tokens(requested: u32, reasoning_effort: Option<&str>) -> u32 {
     match reasoning_effort.map(str::to_ascii_lowercase).as_deref() {
         Some("high" | "xhigh") => requested.max(16_384),
@@ -791,7 +804,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .collect();
 
         let tool_choice = encode_tool_choice(request.tool_choice.as_ref(), !tools.is_empty());
-        let reasoning_effort = normalize_reasoning_effort(request.reasoning_effort.as_deref());
+        let reasoning_effort = if model_supports_reasoning_effort(&request.model) {
+            normalize_reasoning_effort(request.reasoning_effort.as_deref())
+        } else {
+            None
+        };
         // Scale thinking-token headroom only on long generation stages; keep router/question budgets tight.
         let scaled_max_tokens = match request.stage {
             crate::provider::LlmStage::DmResolve
@@ -1381,6 +1398,11 @@ mod tests {
         assert_eq!(normalize_reasoning_effort(Some(" None ")), None);
         assert_eq!(normalize_reasoning_effort(Some("  ")), None);
         assert_eq!(normalize_reasoning_effort(Some("high")), Some("high"));
+        assert!(!model_supports_reasoning_effort("gemini-2.5-flash-image"));
+        assert!(!model_supports_reasoning_effort("gpt-4o-mini"));
+        assert!(model_supports_reasoning_effort("gemini-2.5-flash"));
+        assert!(model_supports_reasoning_effort("gemini-4-hydrogen"));
+        assert!(model_supports_reasoning_effort("gpt-6.2-sol"));
 
         assert_eq!(effective_max_tokens(2048, None), 2048);
         assert_eq!(effective_max_tokens(2048, Some("low")), 4096);
@@ -1598,6 +1620,7 @@ mod tests {
             .generate_image(ImageGenRequest {
                 model: "fixture-image".into(),
                 prompt: "Harbor tavern".into(),
+                chat_id: None,
             })
             .await
             .unwrap();
@@ -1633,6 +1656,7 @@ mod tests {
             .generate_image(ImageGenRequest {
                 model: "fixture-image".into(),
                 prompt: "Harbor tavern".into(),
+                chat_id: None,
             })
             .await
             .unwrap_err();
@@ -1641,6 +1665,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn image_generator_classifies_http_errors_and_redacts_malformed_json() {
         use tokio::io::AsyncWriteExt as _;
 
@@ -1667,6 +1692,7 @@ mod tests {
             .generate_image(ImageGenRequest {
                 model: "fixture-image".into(),
                 prompt: "Harbor".into(),
+                chat_id: None,
             })
             .await
             .unwrap_err();
@@ -1705,6 +1731,7 @@ mod tests {
             .generate_image(ImageGenRequest {
                 model: "fixture-image".into(),
                 prompt: "Harbor".into(),
+                chat_id: None,
             })
             .await
             .unwrap_err();
@@ -1738,6 +1765,7 @@ mod tests {
             .generate_image(ImageGenRequest {
                 model: "fixture-image".into(),
                 prompt: "Harbor".into(),
+                chat_id: None,
             })
             .await
             .unwrap_err();

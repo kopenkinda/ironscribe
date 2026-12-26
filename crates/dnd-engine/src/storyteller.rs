@@ -1070,7 +1070,10 @@ impl StoryInput {
         };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::warn!(
-            outcome,
+            target: "ironscribe::llm",
+            event = "llm_fallback",
+            stage = "public_story",
+            reason = outcome,
             elapsed_ms,
             kind = ?self.kind,
             "public story selection fell back"

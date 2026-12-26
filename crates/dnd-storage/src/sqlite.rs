@@ -260,6 +260,7 @@ struct LlmUsageRow {
     cached_tokens: i64,
     reasoning_tokens: i64,
     est_cost_micros: i64,
+    is_test: i64,
 }
 
 impl LlmUsageRow {
@@ -277,6 +278,7 @@ impl LlmUsageRow {
             cached_tokens: self.cached_tokens,
             reasoning_tokens: self.reasoning_tokens,
             est_cost_micros: self.est_cost_micros,
+            is_test: self.is_test != 0,
         }
     }
 }
@@ -600,11 +602,11 @@ impl Storage for SqliteStorage {
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
                  last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
-                 illustrations_enabled)
+                 illustrations_enabled, is_test)
              SELECT ?2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
                     last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
-                    illustrations_enabled
+                    illustrations_enabled, is_test
                FROM bot_chats
               WHERE chat_id = ?1
              ON CONFLICT(chat_id) DO UPDATE SET
@@ -621,7 +623,8 @@ impl Storage for SqliteStorage {
                 changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, excluded.changelog_thread_id),
                 tags_enabled = MAX(bot_chats.tags_enabled, excluded.tags_enabled),
                 short_delivery_enabled = excluded.short_delivery_enabled,
-                illustrations_enabled = COALESCE(bot_chats.illustrations_enabled, excluded.illustrations_enabled)",
+                illustrations_enabled = COALESCE(bot_chats.illustrations_enabled, excluded.illustrations_enabled),
+                is_test = MAX(bot_chats.is_test, excluded.is_test)",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -1438,16 +1441,19 @@ impl Storage for SqliteStorage {
     ) -> Result<Vec<ActionWindow>> {
         let upper = now_ms.saturating_add(horizon_ms);
         let min_duration = horizon_ms.saturating_mul(2);
+        let live_delay: u64 = 20 * 60 * 1000;
+        let live_open_before = now_ms.saturating_sub(live_delay);
         let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
             "SELECT w.id, w.version, w.status, w.window_json
                FROM action_windows w
                JOIN campaigns c ON c.id = w.campaign_id
                LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
-              WHERE w.status IN ('open', 'closing')
-                AND w.status = 'open'
+              WHERE w.status = 'open'
                 AND w.deadline_ms > ?1
-                AND w.deadline_ms <= ?2
-                AND (w.deadline_ms - w.opens_at_ms) >= ?3
+                AND (
+                    ((w.deadline_ms - w.opens_at_ms) > ?3 AND w.opens_at_ms <= ?4)
+                    OR ((w.deadline_ms - w.opens_at_ms) >= ?3 AND w.deadline_ms <= ?2)
+                )
                 AND json_valid(w.window_json) = 1
                 AND COALESCE(json_extract(w.window_json, '$.reminded_before_deadline'), 0) = 0
                 AND COALESCE(bc.status, 'active') = 'active'
@@ -1457,6 +1463,7 @@ impl Storage for SqliteStorage {
         .bind(to_i64(now_ms)?)
         .bind(to_i64(upper)?)
         .bind(to_i64(min_duration)?)
+        .bind(to_i64(live_open_before)?)
         .fetch_all(&self.reader)
         .await?;
         let mut out = Vec::new();
@@ -1464,9 +1471,10 @@ impl Storage for SqliteStorage {
             match serde_json::from_str::<ActionWindow>(&json) {
                 Ok(w) => {
                     let w = sync_window_columns(w, ver, &status);
-                    if !w.reminded_before_deadline
-                        && w.deadline_ms.saturating_sub(w.opens_at_ms) >= min_duration
-                    {
+                    let duration = w.deadline_ms.saturating_sub(w.opens_at_ms);
+                    let long_due = duration > min_duration && w.opens_at_ms <= live_open_before;
+                    let short_due = duration >= min_duration && w.deadline_ms <= upper;
+                    if !w.reminded_before_deadline && (long_due || short_due) {
                         out.push(w);
                     }
                 }
@@ -1843,9 +1851,14 @@ impl Storage for SqliteStorage {
             total_chats: i64,
             active_chats: i64,
             left_chats: i64,
+            organic_active_chats: i64,
+            test_active_chats: i64,
             chats_active_24h: i64,
             chats_active_7d: i64,
+            organic_chats_active_24h: i64,
+            organic_chats_active_7d: i64,
             chats_zero_turns: i64,
+            organic_chats_zero_turns: i64,
             total_turns: i64,
             total_rolls: i64,
         }
@@ -1861,6 +1874,7 @@ impl Storage for SqliteStorage {
             turns_count: i64,
             rolls_count: i64,
             commands_count: i64,
+            is_test: i64,
         }
         #[derive(sqlx::FromRow)]
         struct CampRow {
@@ -1872,6 +1886,12 @@ impl Storage for SqliteStorage {
             turn: i64,
             updated_at: String,
             chat_title: Option<String>,
+            is_test: i64,
+        }
+        #[derive(sqlx::FromRow)]
+        struct OrganicCampAggRow {
+            organic_campaigns: i64,
+            organic_resolved_turns: i64,
         }
 
         let day_ms: u64 = 86_400_000;
@@ -1882,9 +1902,14 @@ impl Storage for SqliteStorage {
             "SELECT COUNT(*) AS total_chats,
                     COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_chats,
                     COALESCE(SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END), 0) AS left_chats,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND is_test = 0 THEN 1 ELSE 0 END), 0) AS organic_active_chats,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND is_test != 0 THEN 1 ELSE 0 END), 0) AS test_active_chats,
                     COALESCE(SUM(CASE WHEN status = 'active' AND last_activity_ms >= ?1 THEN 1 ELSE 0 END), 0) AS chats_active_24h,
                     COALESCE(SUM(CASE WHEN status = 'active' AND last_activity_ms >= ?2 THEN 1 ELSE 0 END), 0) AS chats_active_7d,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND is_test = 0 AND last_activity_ms >= ?1 THEN 1 ELSE 0 END), 0) AS organic_chats_active_24h,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND is_test = 0 AND last_activity_ms >= ?2 THEN 1 ELSE 0 END), 0) AS organic_chats_active_7d,
                     COALESCE(SUM(CASE WHEN status = 'active' AND turns_count = 0 THEN 1 ELSE 0 END), 0) AS chats_zero_turns,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND is_test = 0 AND turns_count = 0 THEN 1 ELSE 0 END), 0) AS organic_chats_zero_turns,
                     COALESCE(SUM(turns_count), 0) AS total_turns,
                     COALESCE(SUM(rolls_count), 0) AS total_rolls
                FROM bot_chats",
@@ -1898,9 +1923,14 @@ impl Storage for SqliteStorage {
             total_chats: agg.total_chats,
             active_chats: agg.active_chats,
             left_chats: agg.left_chats,
+            organic_active_chats: agg.organic_active_chats,
+            test_active_chats: agg.test_active_chats,
             chats_active_24h: agg.chats_active_24h,
             chats_active_7d: agg.chats_active_7d,
+            organic_chats_active_24h: agg.organic_chats_active_24h,
+            organic_chats_active_7d: agg.organic_chats_active_7d,
             chats_zero_turns: agg.chats_zero_turns,
+            organic_chats_zero_turns: agg.organic_chats_zero_turns,
             total_turns: agg.total_turns,
             total_rolls: agg.total_rolls,
             chats_truncated: agg.total_chats > 200,
@@ -1909,7 +1939,7 @@ impl Storage for SqliteStorage {
 
         let rows = sqlx::query_as::<_, ChatRow>(
             "SELECT chat_id, chat_type, title, status, added_at_ms, last_activity_ms,
-                    left_at_ms, turns_count, rolls_count, commands_count
+                    left_at_ms, turns_count, rolls_count, commands_count, is_test
                FROM bot_chats
               ORDER BY last_activity_ms DESC
               LIMIT 200",
@@ -1929,6 +1959,7 @@ impl Storage for SqliteStorage {
                 turns_count: r.turns_count,
                 rolls_count: r.rolls_count,
                 commands_count: r.commands_count,
+                is_test: r.is_test != 0,
             });
         }
 
@@ -1939,6 +1970,17 @@ impl Storage for SqliteStorage {
             sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(turn), 0) FROM campaigns")
                 .fetch_one(&self.reader)
                 .await?;
+        let organic_camp = sqlx::query_as::<_, OrganicCampAggRow>(
+            "SELECT COUNT(*) AS organic_campaigns,
+                    COALESCE(SUM(CASE WHEN c.turn > 1 THEN c.turn - 1 ELSE 0 END), 0) AS organic_resolved_turns
+               FROM campaigns c
+               LEFT JOIN bot_chats b ON b.chat_id = c.telegram_chat_id
+              WHERE COALESCE(b.is_test, 0) = 0",
+        )
+        .fetch_one(&self.reader)
+        .await?;
+        stats.organic_campaigns = organic_camp.organic_campaigns;
+        stats.organic_resolved_turns = organic_camp.organic_resolved_turns;
         stats.open_windows = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM action_windows WHERE status IN ('open', 'closing')",
         )
@@ -1963,7 +2005,8 @@ impl Storage for SqliteStorage {
 
         let camp_rows = sqlx::query_as::<_, CampRow>(
             "SELECT c.id, c.telegram_chat_id, c.name, c.settings_json, c.members_json,
-                    c.turn, c.updated_at, b.title AS chat_title
+                    c.turn, c.updated_at, b.title AS chat_title,
+                    COALESCE(b.is_test, 0) AS is_test
                FROM campaigns c
                LEFT JOIN bot_chats b ON b.chat_id = c.telegram_chat_id
               ORDER BY c.updated_at DESC
@@ -1988,6 +2031,7 @@ impl Storage for SqliteStorage {
                 members_count,
                 ruleset,
                 updated_at: cr.updated_at,
+                is_test: cr.is_test != 0,
             });
         }
         stats.llm_usage_7d = self.get_llm_usage_summary(7).await?;
@@ -2432,7 +2476,8 @@ impl Storage for SqliteStorage {
             .to_string();
         let rows = sqlx::query_as::<_, LlmUsageRow>(
             "SELECT u.chat_id, bc.title AS chat_title, u.day_utc, u.model, u.stage, u.calls, u.errors,
-                    u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens, u.est_cost_micros
+                    u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens, u.est_cost_micros,
+                    COALESCE(bc.is_test, 0) AS is_test
                FROM llm_usage_daily u
                LEFT JOIN bot_chats bc ON bc.chat_id = u.chat_id
               WHERE u.day_utc >= ?1
@@ -2607,6 +2652,22 @@ impl Storage for SqliteStorage {
         .bind(flag)
         .execute(&self.writer)
         .await?;
+        Ok(())
+    }
+
+    async fn set_chat_is_test(&self, chat_id: i64, is_test: bool) -> Result<()> {
+        sqlx::query("UPDATE bot_chats SET is_test = ?2 WHERE chat_id = ?1")
+            .bind(chat_id)
+            .bind(i64::from(is_test))
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_all_test_chats(&self) -> Result<()> {
+        sqlx::query("UPDATE bot_chats SET is_test = 0 WHERE is_test != 0")
+            .execute(&self.writer)
+            .await?;
         Ok(())
     }
 
@@ -3642,6 +3703,7 @@ mod tests {
                 cached_tokens: 500,
                 reasoning_tokens: 0,
                 est_cost_micros: 420,
+                is_test: false,
             })
             .await
             .unwrap();
@@ -4863,6 +4925,158 @@ mod tests {
                 .await
                 .unwrap(),
             IllustrationClaim::Inserted
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn v018_is_test_cohort_split_and_migration_0016_hygiene() {
+        use dnd_domain::window::{WindowId, WindowKind, WindowStatus};
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+
+        let now_ms: u64 = 1_750_000_000_000;
+        storage
+            .upsert_bot_chat(-100, "supergroup", Some("Organic Active"), "active", now_ms)
+            .await
+            .unwrap();
+        storage
+            .upsert_bot_chat(-200, "supergroup", Some("Test Chat"), "active", now_ms)
+            .await
+            .unwrap();
+        storage
+            .upsert_bot_chat(-300, "supergroup", Some("Zero Organic"), "active", now_ms)
+            .await
+            .unwrap();
+        storage
+            .upsert_bot_chat(-400, "supergroup", Some("Left Chat"), "left", now_ms)
+            .await
+            .unwrap();
+
+        // Non-existent chat ID must not create a phantom row.
+        storage.set_chat_is_test(-99999, true).await.unwrap();
+        // Mark test chat and confirm upsert preserves is_test.
+        storage.set_chat_is_test(-200, true).await.unwrap();
+        storage
+            .upsert_bot_chat(-200, "supergroup", Some("Test Chat"), "active", now_ms + 10)
+            .await
+            .unwrap();
+
+        // Migrating a test chat into an existing non-test chat must keep is_test = true.
+        storage
+            .upsert_bot_chat(-201, "supergroup", Some("Merged Target"), "active", now_ms)
+            .await
+            .unwrap();
+        storage.migrate_chat(-200, -201).await.unwrap();
+
+        // Create campaigns for organic (-100, turn 5 -> 4 resolved), zero-turn organic (-300, turn 1 -> 0 resolved),
+        // test (-201), and left (-400).
+        let mut org_camp = campaign_fixture("camp-org", -100);
+        org_camp.turn = dnd_domain::model::TurnNumber(5);
+        storage.upsert_campaign(&org_camp).await.unwrap();
+        let mut fresh_org_camp = campaign_fixture("camp-fresh", -300);
+        fresh_org_camp.turn = dnd_domain::model::TurnNumber(1);
+        storage.upsert_campaign(&fresh_org_camp).await.unwrap();
+        let mut test_camp = campaign_fixture("camp-test", -201);
+        test_camp.turn = dnd_domain::model::TurnNumber(7);
+        storage.upsert_campaign(&test_camp).await.unwrap();
+        let mut left_camp = campaign_fixture("camp-left", -400);
+        left_camp.turn = dnd_domain::model::TurnNumber(2);
+        storage.upsert_campaign(&left_camp).await.unwrap();
+
+        // Seed an open window on the left chat and undercounted turns_count on -100.
+        let left_win = ActionWindow {
+            id: WindowId("win-left-zombie".into()),
+            campaign_id: left_camp.id.clone(),
+            scene_id: "s1".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: now_ms,
+            deadline_ms: now_ms + 60_000,
+            slots: std::collections::BTreeMap::new(),
+            vote: None,
+            reminded_before_deadline: false,
+            resolve_attempts: 0,
+            closing_started_at_ms: None,
+            next_retry_at_ms: None,
+            scoreboard_message_id: None,
+            version: 1,
+        };
+        storage.upsert_window(&left_win).await.unwrap();
+        sqlx::query("UPDATE bot_chats SET turns_count = 0 WHERE chat_id = -100")
+            .execute(&storage.writer)
+            .await
+            .unwrap();
+
+        // Re-run only the idempotent data-repair statements from migration 0016.
+        let mig_sql = include_str!("../migrations/sqlite/0016_v018_telemetry_and_hygiene.sql");
+        for stmt in mig_sql.split(';').skip(1) {
+            let trimmed = stmt.trim();
+            if !trimmed.is_empty() {
+                sqlx::query(trimmed).execute(&storage.writer).await.unwrap();
+            }
+        }
+
+        let zombie_status: String =
+            sqlx::query_scalar("SELECT status FROM action_windows WHERE id = 'win-left-zombie'")
+                .fetch_one(&storage.reader)
+                .await
+                .unwrap();
+        assert_eq!(zombie_status, "closed");
+        let zombie_json: String = sqlx::query_scalar(
+            "SELECT window_json FROM action_windows WHERE id = 'win-left-zombie'",
+        )
+        .fetch_one(&storage.reader)
+        .await
+        .unwrap();
+        assert!(zombie_json.contains("\"status\":\"closed\""));
+
+        let stats = storage.get_business_stats(now_ms + 100).await.unwrap();
+        assert_eq!(stats.total_chats, 4);
+        assert_eq!(stats.active_chats, 3);
+        assert_eq!(stats.organic_active_chats, 2);
+        assert_eq!(stats.test_active_chats, 1);
+        assert_eq!(stats.organic_chats_active_24h, 2);
+        assert_eq!(stats.organic_chats_active_7d, 2);
+        assert_eq!(stats.organic_chats_zero_turns, 1);
+        assert_eq!(stats.total_campaigns, 4);
+        assert_eq!(stats.organic_campaigns, 3);
+        assert_eq!(stats.total_resolved_turns, 15);
+        assert_eq!(stats.organic_resolved_turns, 5);
+        assert_eq!(stats.open_windows, 0);
+        assert_eq!(
+            stats
+                .chats
+                .iter()
+                .find(|c| c.chat_id == -100)
+                .unwrap()
+                .turns_count,
+            4
+        );
+        assert_eq!(
+            stats
+                .chats
+                .iter()
+                .find(|c| c.chat_id == -300)
+                .unwrap()
+                .turns_count,
+            0
+        );
+        assert!(
+            stats
+                .chats
+                .iter()
+                .find(|c| c.chat_id == -201)
+                .unwrap()
+                .is_test
+        );
+        assert!(
+            stats
+                .recent_campaigns
+                .iter()
+                .find(|c| c.id == "camp-test")
+                .unwrap()
+                .is_test
         );
     }
 }

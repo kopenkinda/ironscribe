@@ -6352,6 +6352,10 @@ impl TurnCoordinator {
                 Err(err) if matches!(err, LlmError::BillingExhausted(_)) => return Err(err.into()),
                 Err(err) => {
                     tracing::warn!(
+                        target: "ironscribe::llm",
+                        event = "llm_fallback",
+                        stage = "dm_resolve",
+                        reason = "prose_fallback_failed",
                         campaign_id = %campaign.id.0,
                         error = %err,
                         "final DM prose fallback failed; synthesizing deterministic summary"

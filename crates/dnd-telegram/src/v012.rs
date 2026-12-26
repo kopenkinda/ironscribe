@@ -279,14 +279,56 @@ pub fn adventure_format_keyboard_with_tone(
             callback_with_theme(&format!("{CB_PREFIX_FORMAT}{n}:{code}"), theme),
         )
     };
-    InlineKeyboardMarkup::new(vec![
+    let mut rows = vec![
         tone_row,
         vec![
             fmt_button("Вылазка · 1 акт", 1),
             fmt_button("Вечер · 2 акта", 2),
             fmt_button("Сага · 3 акта", 3),
         ],
-    ])
+    ];
+    if theme.trim().is_empty() {
+        rows.push(vec![InlineKeyboardButton::callback(
+            "⚡ Готовый ваншот (без ожидания)",
+            format!("{CB_PREFIX_FORMAT}0:{code}"),
+        )]);
+    }
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Format choice decoded from `fmt:` callback data (`0` = instant bundled starter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatChoice {
+    Starter,
+    Generated(CampaignMode),
+}
+
+/// Parse `fmt:` callback data into [`FormatChoice`], tone, and optional theme.
+#[must_use]
+pub fn parse_format_callback_choice(fmt_arg: &str) -> (FormatChoice, CampaignTone, Option<&str>) {
+    let (code, rest) = fmt_arg
+        .split_once(':')
+        .map_or((fmt_arg, None), |(c, r)| (c, Some(r)));
+    let choice = match code {
+        "0" => FormatChoice::Starter,
+        "2" => FormatChoice::Generated(CampaignMode::Evening),
+        "3" => FormatChoice::Generated(CampaignMode::Saga),
+        _ => FormatChoice::Generated(CampaignMode::Oneshot),
+    };
+    let Some(rest) = rest else {
+        return (choice, CampaignTone::Classic, None);
+    };
+    let (head, tail) = rest
+        .split_once(':')
+        .map_or((rest, None), |(h, t)| (h, Some(t)));
+    match tone_from_code(head) {
+        Some(tone) => (choice, tone, tail.filter(|t| !t.is_empty())),
+        None => (
+            choice,
+            CampaignTone::Classic,
+            (!rest.is_empty()).then_some(rest),
+        ),
+    }
 }
 
 /// Parse the payload after `fmt:`: `<n>`, `<n>:<theme>` (legacy, Classic) or `<n>:<c|g|b>[:<theme>]`.
@@ -1287,7 +1329,8 @@ mod tests {
         ] {
             for theme in &themes {
                 let kb = adventure_format_keyboard_with_tone(theme, tone);
-                assert_eq!(kb.inline_keyboard.len(), 2);
+                let expected_rows = if theme.trim().is_empty() { 3 } else { 2 };
+                assert_eq!(kb.inline_keyboard.len(), expected_rows);
                 assert_eq!(kb.inline_keyboard[0].len(), 3);
                 assert_eq!(kb.inline_keyboard[1].len(), 3);
                 for (text, data) in buttons(&kb) {
@@ -1337,6 +1380,65 @@ mod tests {
         assert_eq!((t, th), (CampaignTone::Classic, Some("тема")));
         let (_, t, th) = parse_format_callback("1:детектив: ночь");
         assert_eq!((t, th), (CampaignTone::Classic, Some("детектив: ночь")));
+    }
+
+    #[test]
+    fn parse_format_choice_and_starter_row_fit_callback_limit() {
+        assert_eq!(
+            parse_format_callback_choice("0:c"),
+            (FormatChoice::Starter, CampaignTone::Classic, None)
+        );
+        assert_eq!(
+            parse_format_callback_choice("0:b"),
+            (FormatChoice::Starter, CampaignTone::Brutal, None)
+        );
+        assert_eq!(
+            parse_format_callback_choice("1:g:маяк"),
+            (
+                FormatChoice::Generated(CampaignMode::Oneshot),
+                CampaignTone::Grim,
+                Some("маяк"),
+            )
+        );
+        assert_eq!(
+            parse_format_callback_choice("2:c"),
+            (
+                FormatChoice::Generated(CampaignMode::Evening),
+                CampaignTone::Classic,
+                None
+            )
+        );
+        assert_eq!(
+            parse_format_callback_choice("3:b"),
+            (
+                FormatChoice::Generated(CampaignMode::Saga),
+                CampaignTone::Brutal,
+                None
+            )
+        );
+
+        let kb_empty = adventure_format_keyboard_with_tone("", CampaignTone::Grim);
+        assert_eq!(kb_empty.inline_keyboard.len(), 3);
+        let starter_btn = &kb_empty.inline_keyboard[2][0];
+        if let teloxide::types::InlineKeyboardButtonKind::CallbackData(data) = &starter_btn.kind {
+            assert_eq!(data, "fmt:0:g");
+            assert!(data.len() <= 64);
+        } else {
+            panic!("expected callback button for starter row");
+        }
+        let kb_themed = adventure_format_keyboard_with_tone("пираты", CampaignTone::Classic);
+        assert_eq!(kb_themed.inline_keyboard.len(), 2);
+
+        let welcome = crate::render::welcome_keyboard(None);
+        assert_eq!(welcome.inline_keyboard[0].len(), 2);
+        assert!(matches!(
+            &welcome.inline_keyboard[0][0].kind,
+            teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d == "fmt:0:c"
+        ));
+        assert!(matches!(
+            &welcome.inline_keyboard[0][1].kind,
+            teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d == crate::render::INFO_NEW_PICKER_CALLBACK
+        ));
     }
 
     #[test]
