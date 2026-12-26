@@ -96,13 +96,10 @@ pub(crate) async fn abandon_chat_and_mark_left(
             .close_open_windows_for_campaign(&camp.id)
             .await
             .unwrap_or(0);
-        let was_paused_unfinished = if closed == 0 {
-            crate::bot::unfinished_paused_campaign_party(storage, chat_id)
+        let was_paused_unfinished = closed == 0
+            && crate::bot::unfinished_paused_campaign_party(storage, chat_id)
                 .await
-                .is_some()
-        } else {
-            false
-        };
+                .is_some();
         if closed > 0 || was_paused_unfinished {
             record_campaign_abandoned_once(
                 storage,
