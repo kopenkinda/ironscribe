@@ -11,7 +11,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "refresh": "30s",
   "templating": {
     "list": [
@@ -90,11 +90,17 @@
           "root_selector": "",
           "columns": [
             { "selector": "active_chats", "text": "active_chats", "type": "number" },
+            { "selector": "organic_active_chats", "text": "organic_active_chats", "type": "number" },
+            { "selector": "test_active_chats", "text": "test_active_chats", "type": "number" },
             { "selector": "chats_active_24h", "text": "chats_active_24h", "type": "number" },
             { "selector": "chats_active_7d", "text": "chats_active_7d", "type": "number" },
+            { "selector": "organic_chats_active_24h", "text": "organic_chats_active_24h", "type": "number" },
+            { "selector": "organic_chats_active_7d", "text": "organic_chats_active_7d", "type": "number" },
             { "selector": "chats_zero_turns", "text": "chats_zero_turns", "type": "number" },
             { "selector": "total_campaigns", "text": "total_campaigns", "type": "number" },
+            { "selector": "organic_campaigns", "text": "organic_campaigns", "type": "number" },
             { "selector": "total_resolved_turns", "text": "total_resolved_turns", "type": "number" },
+            { "selector": "organic_resolved_turns", "text": "organic_resolved_turns", "type": "number" },
             { "selector": "open_windows", "text": "open_windows", "type": "number" },
             { "selector": "outbox_pending", "text": "outbox_pending", "type": "number" },
             { "selector": "outbox_dead", "text": "outbox_dead", "type": "number" }
@@ -103,10 +109,42 @@
       ]
     },
     {
+      "id": 16,
+      "type": "stat",
+      "title": "Organic Active",
+      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^organic_active_chats$/",
+          "values": false
+        }
+      },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
+    },
+    {
+      "id": 17,
+      "type": "stat",
+      "title": "Test Chats",
+      "gridPos": { "h": 4, "w": 2, "x": 6, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^test_active_chats$/",
+          "values": false
+        }
+      },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
+    },
+    {
       "id": 3,
       "type": "stat",
       "title": "Active 24h",
-      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
+      "gridPos": { "h": 4, "w": 2, "x": 8, "y": 1 },
       "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
       "options": {
         "reduceOptions": {
@@ -122,7 +160,7 @@
       "id": 4,
       "type": "stat",
       "title": "Active 7d",
-      "gridPos": { "h": 4, "w": 3, "x": 6, "y": 1 },
+      "gridPos": { "h": 4, "w": 2, "x": 10, "y": 1 },
       "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
       "options": {
         "reduceOptions": {
@@ -138,7 +176,7 @@
       "id": 5,
       "type": "stat",
       "title": "Zero-Turn Chats",
-      "gridPos": { "h": 4, "w": 3, "x": 9, "y": 1 },
+      "gridPos": { "h": 4, "w": 2, "x": 12, "y": 1 },
       "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
       "options": {
         "reduceOptions": {
@@ -154,7 +192,7 @@
       "id": 6,
       "type": "stat",
       "title": "Campaigns",
-      "gridPos": { "h": 4, "w": 3, "x": 12, "y": 1 },
+      "gridPos": { "h": 4, "w": 2, "x": 14, "y": 1 },
       "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
       "options": {
         "reduceOptions": {
@@ -170,7 +208,7 @@
       "id": 7,
       "type": "stat",
       "title": "Resolved Turns",
-      "gridPos": { "h": 4, "w": 3, "x": 15, "y": 1 },
+      "gridPos": { "h": 4, "w": 2, "x": 16, "y": 1 },
       "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
       "options": {
         "reduceOptions": {
@@ -356,6 +394,7 @@
             { "selector": "chat_type", "text": "Type", "type": "string" },
             { "selector": "title", "text": "Title", "type": "string" },
             { "selector": "status", "text": "Status", "type": "string" },
+            { "selector": "is_test", "text": "Test", "type": "boolean" },
             { "selector": "turns_count", "text": "Turns", "type": "number" },
             { "selector": "rolls_count", "text": "Rolls", "type": "number" },
             { "selector": "commands_count", "text": "Commands", "type": "number" },
@@ -389,6 +428,7 @@
             { "selector": "turn", "text": "Turn", "type": "number" },
             { "selector": "members_count", "text": "Players", "type": "number" },
             { "selector": "ruleset", "text": "Ruleset", "type": "string" },
+            { "selector": "is_test", "text": "Test", "type": "boolean" },
             { "selector": "updated_at", "text": "Updated", "type": "string" }
           ]
         }
@@ -418,6 +458,7 @@
             { "selector": "chat_id", "text": "Chat ID", "type": "number" },
             { "selector": "model", "text": "Model", "type": "string" },
             { "selector": "stage", "text": "Stage", "type": "string" },
+            { "selector": "is_test", "text": "Test", "type": "boolean" },
             { "selector": "calls", "text": "Calls", "type": "number" },
             { "selector": "errors", "text": "Errors", "type": "number" },
             { "selector": "input_tokens", "text": "Input", "type": "number" },
@@ -468,6 +509,45 @@
         {
           "refId": "A",
           "expr": "{job=\"$loki_job\"} | json | __error__=\"\" | target=\"ironscribe::biz\""
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "type": "row",
+      "title": "Play Funnel & Stage Durations (Loki ironscribe::play)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 39 }
+    },
+    {
+      "id": 41,
+      "type": "logs",
+      "title": "Play Funnel Events",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{job=\"$loki_job\"} | json | __error__=\"\" | target=\"ironscribe::play\" | event=\"play_event\""
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Play Stage p50 / p90 (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "quantile_over_time(0.50, {job=\"$loki_job\"} | json target, event, stage, duration_ms | __error__=\"\" | target=\"ironscribe::play\" | event=\"play_stage\" | unwrap duration_ms [$__interval]) by (stage)",
+          "legendFormat": "p50 {{stage}}"
+        },
+        {
+          "refId": "B",
+          "expr": "quantile_over_time(0.90, {job=\"$loki_job\"} | json target, event, stage, duration_ms | __error__=\"\" | target=\"ironscribe::play\" | event=\"play_stage\" | unwrap duration_ms [$__interval]) by (stage)",
+          "legendFormat": "p90 {{stage}}"
         }
       ]
     }
