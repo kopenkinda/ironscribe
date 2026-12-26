@@ -969,11 +969,14 @@ pub(crate) fn spawn_window_resolution(
     close_detail: &'static str,
 ) {
     let span = tracing::info_span!(
+        parent: None,
         "turn.resolve",
         chat_id = redact_chat_id_for_log(target.chat_id.0),
         campaign_id = %campaign_id.0,
         window_id = %window_id.0,
+        close_detail = close_detail,
     );
+    span.follows_from(tracing::Span::current());
     let tasks_ctx = ctx.clone();
     tasks_ctx.tasks.spawn(
         async move {
@@ -1384,6 +1387,53 @@ pub(crate) fn has_waiting_players(window: &ActionWindow) -> bool {
     }
 }
 
+pub(crate) const LIVE_QUORUM_REMINDER_DELAY_MS: u64 = 20 * 60 * 1000;
+pub(crate) const LIVE_IDLE_REMINDER_DELAY_MS: u64 = 45 * 60 * 1000;
+
+pub(crate) fn reminder_message_for_window(
+    window: &ActionWindow,
+    waiting: &str,
+    now: u64,
+) -> Option<String> {
+    let duration = window.deadline_ms.saturating_sub(window.opens_at_ms);
+    let is_long = duration > REMINDER_HORIZON_MS.saturating_mul(2);
+    if is_long {
+        let age_ms = now.saturating_sub(window.opens_at_ms);
+        let has_ready_teammate = match window.kind {
+            WindowKind::Action => window
+                .slots
+                .values()
+                .any(|s| matches!(s, PlayerSlotState::ActionRecorded { ready: true, .. })),
+            WindowKind::Vote => window.vote.as_ref().is_some_and(|v| !v.votes.is_empty()),
+        };
+        if has_ready_teammate {
+            if age_ms < LIVE_QUORUM_REMINDER_DELAY_MS {
+                return None;
+            }
+            Some(format!(
+                "<b>Ход продолжается ({}):</b> часть отряда уже готова, ждем остальных (до автопаузы {}).\n{waiting}",
+                kind_label(window.kind),
+                fmt_remaining(window.deadline_ms, now),
+            ))
+        } else {
+            if age_ms < LIVE_IDLE_REMINDER_DELAY_MS {
+                return None;
+            }
+            Some(format!(
+                "<b>Напоминание о ходе ({}):</b> до автопаузы {}.\n{waiting}",
+                kind_label(window.kind),
+                fmt_remaining(window.deadline_ms, now),
+            ))
+        }
+    } else {
+        Some(format!(
+            "<b>Напоминание о ходе ({}):</b> осталось {}.\n{waiting}",
+            kind_label(window.kind),
+            fmt_remaining(window.deadline_ms, now),
+        ))
+    }
+}
+
 pub(crate) async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, now: u64) {
     let storage = &ctx.coordinator.storage;
     let windows = match storage
@@ -1397,15 +1447,19 @@ pub(crate) async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, 
         }
     };
     for window in windows {
-        let Ok(Some(campaign)) = storage.get_campaign(&window.campaign_id).await else {
-            continue;
-        };
         if !has_waiting_players(&window) {
             let _ = storage
                 .mark_window_reminded(&window.campaign_id, &window.id)
                 .await;
             continue;
         }
+        // Check long-window warm reminder eligibility before extra DB queries for campaign/names.
+        if reminder_message_for_window(&window, "", now).is_none() {
+            continue;
+        }
+        let Ok(Some(campaign)) = storage.get_campaign(&window.campaign_id).await else {
+            continue;
+        };
         let is_private = campaign.telegram_chat_id > 0;
         let names = load_player_names(ctx, &campaign.id).await;
         let waiting = format_waiting_summary(&window, &names, !is_private);
@@ -1415,6 +1469,9 @@ pub(crate) async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, 
                 .await;
             continue;
         }
+        let Some(text) = reminder_message_for_window(&window, &waiting, now) else {
+            continue;
+        };
         // Atomically flip `reminded_before_deadline` without overwriting concurrent slot updates.
         match storage
             .mark_window_reminded(&window.campaign_id, &window.id)
@@ -1424,11 +1481,6 @@ pub(crate) async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, 
             Ok(false) | Err(_) => continue,
         }
         let target = ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id);
-        let text = format!(
-            "<b>Напоминание о ходе ({}):</b> осталось {}.\n{waiting}",
-            kind_label(window.kind),
-            fmt_remaining(window.deadline_ms, now),
-        );
         match send_text_html(bot, &ctx.metrics, target, &text, None).await {
             Ok(sent) => {
                 schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
@@ -2089,5 +2141,81 @@ mod delivery_committed_tests {
             crate::bot::unfinished_paused_campaign_party(&storage, -1003).await,
             Some((camp_paused.id, PartySizeLabel::Solo))
         );
+    }
+
+    #[tokio::test]
+    async fn warm_reminder_timing_and_quorum_messaging() {
+        use dnd_storage::Storage as _;
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+        let camp = test_campaign("camp-rem", -2001);
+        storage.upsert_campaign(&camp).await.unwrap();
+        storage
+            .upsert_bot_chat(-2001, "supergroup", Some("Party"), "active", 1_000)
+            .await
+            .unwrap();
+
+        let opens_at = 1_000_000_u64;
+        let twelve_h = 12 * 60 * 60 * 1000_u64;
+        let mut long_win = test_window("w-long", "camp-rem", WindowStatus::Open);
+        long_win.opens_at_ms = opens_at;
+        long_win.deadline_ms = opens_at + twelve_h;
+        long_win.slots.insert(UserId(1), PlayerSlotState::Pending);
+        long_win.slots.insert(UserId(2), PlayerSlotState::Pending);
+        storage.upsert_window(&long_win).await.unwrap();
+
+        // At +10m: SQL does not return the window yet.
+        assert_eq!(
+            storage
+                .list_windows_needing_reminder(opens_at + 10 * 60 * 1000, REMINDER_HORIZON_MS)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        // At +25m with nobody ready: SQL returns it, but reminder_message_for_window defers (None).
+        let at_25m = opens_at + 25 * 60 * 1000;
+        let due = storage
+            .list_windows_needing_reminder(at_25m, REMINDER_HORIZON_MS)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(reminder_message_for_window(&due[0], "Ждем: А, Б", at_25m).is_none());
+
+        // At +25m with one player ready: emits warm quorum nudge.
+        let mut ready_win = due[0].clone();
+        ready_win.slots.insert(
+            UserId(1),
+            PlayerSlotState::ActionRecorded {
+                text: "Иду вперед".into(),
+                action_rev: 1,
+                source_message_id: 1,
+                stakes: None,
+                stakes_message_id: None,
+                locked_roll: None,
+                confirmed: true,
+                ready: true,
+            },
+        );
+        let msg = reminder_message_for_window(&ready_win, "Ждем: Б", at_25m).unwrap();
+        assert!(msg.contains("часть отряда уже готова"), "got: {msg}");
+
+        // At +46m with nobody ready: emits idle nudge.
+        let at_46m = opens_at + 46 * 60 * 1000;
+        let idle = reminder_message_for_window(&due[0], "Ждем: А, Б", at_46m).unwrap();
+        assert!(idle.contains("Напоминание о ходе"), "got: {idle}");
+        assert!(idle.contains("до автопаузы"), "got: {idle}");
+
+        // Short 2h window keeps legacy 1h-before-deadline phrasing.
+        let mut short_win = test_window("w-short", "camp-rem", WindowStatus::Open);
+        short_win.opens_at_ms = opens_at;
+        short_win.deadline_ms = opens_at + 2 * REMINDER_HORIZON_MS;
+        let short_msg = reminder_message_for_window(
+            &short_win,
+            "Ждем: А",
+            opens_at + REMINDER_HORIZON_MS + 1_000,
+        )
+        .unwrap();
+        assert!(short_msg.contains("осталось"), "got: {short_msg}");
     }
 }

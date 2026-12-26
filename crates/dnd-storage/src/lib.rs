@@ -51,6 +51,8 @@ pub struct BotChatRecord {
     pub turns_count: i64,
     pub rolls_count: i64,
     pub commands_count: i64,
+    #[serde(default)]
+    pub is_test: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,8 @@ pub struct CampaignStatRow {
     pub members_count: usize,
     pub ruleset: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub is_test: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,10 +74,22 @@ pub struct BusinessStats {
     pub total_chats: i64,
     pub active_chats: i64,
     pub left_chats: i64,
+    #[serde(default)]
+    pub organic_active_chats: i64,
+    #[serde(default)]
+    pub test_active_chats: i64,
     pub chats_active_24h: i64,
     pub chats_active_7d: i64,
+    #[serde(default)]
+    pub organic_chats_active_24h: i64,
+    #[serde(default)]
+    pub organic_chats_active_7d: i64,
     pub chats_zero_turns: i64,
+    #[serde(default)]
+    pub organic_chats_zero_turns: i64,
     pub total_campaigns: i64,
+    #[serde(default)]
+    pub organic_campaigns: i64,
     pub open_windows: i64,
     pub outbox_pending: i64,
     #[serde(default)]
@@ -82,6 +98,8 @@ pub struct BusinessStats {
     pub total_events: i64,
     pub total_turns: i64,
     pub total_resolved_turns: i64,
+    #[serde(default)]
+    pub organic_resolved_turns: i64,
     pub total_rolls: i64,
     pub chats_truncated: bool,
     pub chats: Vec<BotChatRecord>,
@@ -107,6 +125,8 @@ pub struct LlmUsageRecord {
     pub cached_tokens: i64,
     pub reasoning_tokens: i64,
     pub est_cost_micros: i64,
+    #[serde(default)]
+    pub is_test: bool,
 }
 
 const fn default_true() -> bool {
@@ -561,6 +581,14 @@ pub trait Storage: Send + Sync {
         chat_id: i64,
         enabled: Option<bool>,
     ) -> Result<()>;
+
+    /// Persist whether a chat belongs to internal/test traffic (`is_test`).
+    /// Updates existing rows only so unvisited IDs never inflate `total_chats`.
+    async fn set_chat_is_test(&self, chat_id: i64, is_test: bool) -> Result<()>;
+
+    /// Reset `is_test` on all existing rows so removing an ID from `TEST_CHAT_IDS`
+    /// returns it to the organic cohort on restart.
+    async fn clear_all_test_chats(&self) -> Result<()>;
     /// Atomically claim a durable per-campaign illustration slot (`<= max_per_campaign`).
     /// Re-claiming an existing `slot_key` is idempotent (`AlreadyClaimed`).
     async fn try_claim_campaign_illustration(

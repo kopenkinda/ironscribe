@@ -31,7 +31,7 @@ pub(crate) const WELCOME_PRIVATE: &str = concat!(
     "Здесь, в личных сообщениях, можно играть в одиночку: просто пишите, что делает ваш герой, ",
     "отвечать реплаем не обязательно.\n\n",
     "<b>Как начать:</b>\n",
-    "1. Запустите короткое приключение командой /new_oneshot (или /new_oneshot с вашей темой).\n",
+    "1. Нажмите <b>«▶️ Быстрый старт»</b> ниже, чтобы сразу открыть первую сцену без ожидания, или запустите /new_oneshot для своей темы.\n",
     "2. Выберите класс героя кнопкой под сценой или командой /join.\n",
     "3. Напишите действие героя, подтвердите ставки и бросьте кубик кнопкой.\n\n",
     "Чтобы играть с друзьями, добавьте меня в групповой чат. Полные правила: /rules",
@@ -44,7 +44,7 @@ pub(crate) const GROUP_JOIN_WELCOME: &str = concat!(
     "<b>Права администратора не нужны:</b> бот сам умеет убирать свои служебные сообщения (/cleanup). ",
     "В группах с топиками просто запустите /new_oneshot в нужном топике (или перенесите игру командой /topic).\n\n",
     "<b>С чего начать:</b>\n",
-    "1. Введите /new_oneshot, чтобы запустить приключение.\n",
+    "1. Нажмите <b>«▶️ Быстрый старт»</b> ниже для мгновенного старта без ожидания или введите /new_oneshot.\n",
     "2. Каждый участник выбирает героя кнопкой под сценой (или командой /join).\n",
     "3. Чтобы заявить действие, ответьте реплаем на сцену и напишите, что делает ваш герой.\n\n",
     "Подробные правила и все команды всегда доступны по кнопке ниже или через /rules.",
@@ -88,12 +88,19 @@ pub(crate) const RULES_GUIDE: &str = concat!(
 );
 
 pub(crate) const INFO_RULES_CALLBACK: &str = "info:rules";
+pub(crate) const INFO_NEW_PICKER_CALLBACK: &str = "info:new";
 
 pub(crate) fn welcome_keyboard(donate_url: Option<&str>) -> InlineKeyboardMarkup {
-    let mut rows = vec![vec![InlineKeyboardButton::callback(
-        "Правила и как играть",
-        INFO_RULES_CALLBACK,
-    )]];
+    let mut rows = vec![
+        vec![
+            InlineKeyboardButton::callback("▶️ Быстрый старт", "fmt:0:c"),
+            InlineKeyboardButton::callback("🎲 Свое приключение", INFO_NEW_PICKER_CALLBACK),
+        ],
+        vec![InlineKeyboardButton::callback(
+            "Правила и как играть",
+            INFO_RULES_CALLBACK,
+        )],
+    ];
     if let Some(url) = donate_url.and_then(|u| reqwest::Url::parse(u).ok()) {
         rows.push(vec![InlineKeyboardButton::url("Поддержать бота", url)]);
     }

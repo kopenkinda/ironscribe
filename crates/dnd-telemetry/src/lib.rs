@@ -559,6 +559,8 @@ pub struct Metrics {
     db_busy: Counter,
     tg_api_duration: Family<TgApiLabels, Histogram>,
     tg_429: Counter,
+    tg_polling_errors: Counter,
+    consecutive_polling_errors: AtomicU64,
     sweeper_tick_duration: Histogram,
     last_sweeper_tick_ms: AtomicU64,
     cleanup_deleted: Counter,
@@ -568,6 +570,32 @@ pub struct Metrics {
     play_events: Family<PlayEventLabels, Counter>,
     play_post_budget: Family<PostBudgetLabels, Counter>,
     play_photo_outcomes: Family<PhotoOutcomeLabels, Counter>,
+    rt_updates_total: AtomicU64,
+    rt_commands_ok_total: AtomicU64,
+    rt_commands_error_total: AtomicU64,
+    rt_turns_submitted_total: AtomicU64,
+    rt_dice_rolls_total: AtomicU64,
+    rt_windows_closed_ready_total: AtomicU64,
+    rt_windows_closed_timeout_total: AtomicU64,
+    rt_llm_calls_ok_total: AtomicU64,
+    rt_llm_calls_error_total: AtomicU64,
+    rt_llm_cost_usd_micros_total: AtomicU64,
+    rt_llm_inflight: AtomicU64,
+    rt_tg_api_errors_total: AtomicU64,
+    rt_tg_429_total: AtomicU64,
+    rt_db_busy_total: AtomicU64,
+    rt_db_conflicts_total: AtomicU64,
+    rt_polling_errors_total: AtomicU64,
+    pf_lobby_opened: AtomicU64,
+    pf_campaign_started: AtomicU64,
+    pf_campaign_finished: AtomicU64,
+    pf_campaign_abandoned: AtomicU64,
+    pf_player_paused: AtomicU64,
+    pf_slot_offered: AtomicU64,
+    pf_slot_started: AtomicU64,
+    pf_slot_confirmed: AtomicU64,
+    pf_slot_timed_out: AtomicU64,
+    pf_item_offered: AtomicU64,
 }
 
 impl Metrics {
@@ -839,6 +867,13 @@ impl Metrics {
             tg_429.clone(),
         );
 
+        let tg_polling_errors = Counter::default();
+        registry.register(
+            "ironscribe_tg_polling_errors",
+            "Telegram long-polling errors observed by dispatcher",
+            tg_polling_errors.clone(),
+        );
+
         let sweeper_tick_duration = Histogram::new(exponential_buckets(0.01, 2.0, 10));
         registry.register(
             "ironscribe_sweeper_tick_seconds",
@@ -903,6 +938,8 @@ impl Metrics {
             db_busy,
             tg_api_duration,
             tg_429,
+            tg_polling_errors,
+            consecutive_polling_errors: AtomicU64::new(0),
             sweeper_tick_duration,
             last_sweeper_tick_ms: AtomicU64::new(0),
             cleanup_deleted,
@@ -912,16 +949,48 @@ impl Metrics {
             play_events,
             play_post_budget,
             play_photo_outcomes,
+            rt_updates_total: AtomicU64::new(0),
+            rt_commands_ok_total: AtomicU64::new(0),
+            rt_commands_error_total: AtomicU64::new(0),
+            rt_turns_submitted_total: AtomicU64::new(0),
+            rt_dice_rolls_total: AtomicU64::new(0),
+            rt_windows_closed_ready_total: AtomicU64::new(0),
+            rt_windows_closed_timeout_total: AtomicU64::new(0),
+            rt_llm_calls_ok_total: AtomicU64::new(0),
+            rt_llm_calls_error_total: AtomicU64::new(0),
+            rt_llm_cost_usd_micros_total: AtomicU64::new(0),
+            rt_llm_inflight: AtomicU64::new(0),
+            rt_tg_api_errors_total: AtomicU64::new(0),
+            rt_tg_429_total: AtomicU64::new(0),
+            rt_db_busy_total: AtomicU64::new(0),
+            rt_db_conflicts_total: AtomicU64::new(0),
+            rt_polling_errors_total: AtomicU64::new(0),
+            pf_lobby_opened: AtomicU64::new(0),
+            pf_campaign_started: AtomicU64::new(0),
+            pf_campaign_finished: AtomicU64::new(0),
+            pf_campaign_abandoned: AtomicU64::new(0),
+            pf_player_paused: AtomicU64::new(0),
+            pf_slot_offered: AtomicU64::new(0),
+            pf_slot_started: AtomicU64::new(0),
+            pf_slot_confirmed: AtomicU64::new(0),
+            pf_slot_timed_out: AtomicU64::new(0),
+            pf_item_offered: AtomicU64::new(0),
         }
     }
 
     pub fn record_update(&self, kind: UpdateKind, chat_type: ChatTypeLabel) {
+        self.consecutive_polling_errors.store(0, Ordering::Relaxed);
+        self.rt_updates_total.fetch_add(1, Ordering::Relaxed);
         self.telegram_updates
             .get_or_create(&UpdateLabels { kind, chat_type })
             .inc();
     }
 
     pub fn record_command(&self, command: CommandLabel, outcome: OutcomeLabel) {
+        match outcome {
+            OutcomeLabel::Ok => self.rt_commands_ok_total.fetch_add(1, Ordering::Relaxed),
+            OutcomeLabel::Error => self.rt_commands_error_total.fetch_add(1, Ordering::Relaxed),
+        };
         self.commands
             .get_or_create(&CommandLabels { command, outcome })
             .inc();
@@ -934,6 +1003,8 @@ impl Metrics {
     }
 
     pub fn record_turn_submitted(&self) {
+        self.rt_turns_submitted_total
+            .fetch_add(1, Ordering::Relaxed);
         self.turns_submitted.inc();
     }
 
@@ -942,6 +1013,14 @@ impl Metrics {
     }
 
     pub fn record_window_closed(&self, reason: WindowCloseLabel) {
+        match reason {
+            WindowCloseLabel::Early => self
+                .rt_windows_closed_ready_total
+                .fetch_add(1, Ordering::Relaxed),
+            WindowCloseLabel::Timeout => self
+                .rt_windows_closed_timeout_total
+                .fetch_add(1, Ordering::Relaxed),
+        };
         self.windows_closed
             .get_or_create(&WindowCloseLabels { reason })
             .inc();
@@ -967,6 +1046,14 @@ impl Metrics {
         self.changelog_announced.inc();
     }
 
+    pub fn record_polling_error(&self) -> u64 {
+        self.rt_polling_errors_total.fetch_add(1, Ordering::Relaxed);
+        self.tg_polling_errors.inc();
+        self.consecutive_polling_errors
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
     pub fn record_play_stage_duration(
         &self,
         mode: GameModeLabel,
@@ -975,13 +1062,28 @@ impl Metrics {
         duration_secs: f64,
     ) {
         if duration_secs.is_finite() {
+            let clamped = duration_secs.max(0.0);
             self.play_stage_duration
                 .get_or_create(&PlayStageLabels {
                     mode,
                     party_size,
                     stage,
                 })
-                .observe(duration_secs.max(0.0));
+                .observe(clamped);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let duration_ms = (clamped * 1000.0) as u64;
+            let (trace_id, span_id) = current_otel_trace_ids();
+            tracing::info!(
+                target: "ironscribe::play",
+                event = "play_stage",
+                mode = ?mode,
+                party_size = ?party_size,
+                stage = ?stage,
+                duration_ms = duration_ms,
+                trace_id = %trace_id,
+                span_id = %span_id,
+                "play stage"
+            );
         }
     }
 
@@ -992,14 +1094,7 @@ impl Metrics {
         source: InputSourceLabel,
         event: PlayEventLabel,
     ) {
-        self.play_events
-            .get_or_create(&PlayEventLabels {
-                mode,
-                party_size,
-                source,
-                event,
-            })
-            .inc();
+        self.record_play_event_by(mode, party_size, source, event, 1);
     }
 
     pub fn record_play_event_by(
@@ -1010,16 +1105,65 @@ impl Metrics {
         event: PlayEventLabel,
         count: u64,
     ) {
-        if count > 0 {
-            self.play_events
-                .get_or_create(&PlayEventLabels {
-                    mode,
-                    party_size,
-                    source,
-                    event,
-                })
-                .inc_by(count);
+        if count == 0 {
+            return;
         }
+        self.play_events
+            .get_or_create(&PlayEventLabels {
+                mode,
+                party_size,
+                source,
+                event,
+            })
+            .inc_by(count);
+        match event {
+            PlayEventLabel::LobbyOpened => {
+                self.pf_lobby_opened.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::CampaignStarted => {
+                self.pf_campaign_started.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::CampaignFinished => {
+                self.pf_campaign_finished
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::CampaignAbandoned => {
+                self.pf_campaign_abandoned
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::PlayerPaused => {
+                self.pf_player_paused.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::ProposalOffered => {
+                self.pf_slot_offered.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::SlotStarted => {
+                self.pf_slot_started.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::SlotConfirmed => {
+                self.pf_slot_confirmed.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::SlotDroppedDeadline => {
+                self.pf_slot_timed_out.fetch_add(count, Ordering::Relaxed);
+            }
+            PlayEventLabel::ItemOffered => {
+                self.pf_item_offered.fetch_add(count, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        let (trace_id, span_id) = current_otel_trace_ids();
+        tracing::info!(
+            target: "ironscribe::play",
+            event = "play_event",
+            mode = ?mode,
+            party_size = ?party_size,
+            source = ?source,
+            play_event = ?event,
+            count = count,
+            trace_id = %trace_id,
+            span_id = %span_id,
+            "play event"
+        );
     }
 
     pub fn record_post_budget(
@@ -1035,6 +1179,17 @@ impl Metrics {
                 outcome,
             })
             .inc();
+        let (trace_id, span_id) = current_otel_trace_ids();
+        tracing::info!(
+            target: "ironscribe::play",
+            event = "post_budget",
+            mode = ?mode,
+            kind = ?kind,
+            outcome = ?outcome,
+            trace_id = %trace_id,
+            span_id = %span_id,
+            "post budget"
+        );
     }
 
     pub fn record_photo_outcome(
@@ -1050,9 +1205,21 @@ impl Metrics {
                 reason,
             })
             .inc();
+        let (trace_id, span_id) = current_otel_trace_ids();
+        tracing::info!(
+            target: "ironscribe::play",
+            event = "photo_outcome",
+            mode = ?mode,
+            source = ?source,
+            reason = ?reason,
+            trace_id = %trace_id,
+            span_id = %span_id,
+            "photo outcome"
+        );
     }
 
     pub fn record_roll(&self, natural_d20: Option<u8>) {
+        self.rt_dice_rolls_total.fetch_add(1, Ordering::Relaxed);
         self.dice_rolls.inc();
         if let Some(face) = natural_d20
             && (1..=20).contains(&face)
@@ -1062,10 +1229,23 @@ impl Metrics {
     }
 
     pub fn inc_llm_inflight(&self) {
+        self.rt_llm_inflight.fetch_add(1, Ordering::Relaxed);
         self.llm_inflight.inc();
     }
 
     pub fn dec_llm_inflight(&self) {
+        let mut cur = self.rt_llm_inflight.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.rt_llm_inflight.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
         self.llm_inflight.dec();
     }
 
@@ -1084,9 +1264,11 @@ impl Metrics {
             .get_or_create(&DbOpLabels { op })
             .observe(duration_secs);
         if is_conflict {
+            self.rt_db_conflicts_total.fetch_add(1, Ordering::Relaxed);
             self.db_conflicts.inc();
         }
         if is_busy {
+            self.rt_db_busy_total.fetch_add(1, Ordering::Relaxed);
             self.db_busy.inc();
         }
     }
@@ -1095,12 +1277,14 @@ impl Metrics {
         let outcome = if ok {
             OutcomeLabel::Ok
         } else {
+            self.rt_tg_api_errors_total.fetch_add(1, Ordering::Relaxed);
             OutcomeLabel::Error
         };
         self.tg_api_duration
             .get_or_create(&TgApiLabels { method, outcome })
             .observe(duration_secs);
         if is_429 {
+            self.rt_tg_429_total.fetch_add(1, Ordering::Relaxed);
             self.tg_429.inc();
         }
     }
@@ -1154,10 +1338,13 @@ impl Metrics {
     ) -> i64 {
         let bucket = bucket_model_name(model).to_owned();
         let outcome = if ok {
+            self.rt_llm_calls_ok_total.fetch_add(1, Ordering::Relaxed);
             self.llm_consecutive_errors.store(0, Ordering::Relaxed);
             self.llm_consecutive_errors_gauge.set(0);
             OutcomeLabel::Ok
         } else {
+            self.rt_llm_calls_error_total
+                .fetch_add(1, Ordering::Relaxed);
             let next = self.llm_consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
             self.llm_consecutive_errors_gauge
                 .set(i64::try_from(next).unwrap_or(i64::MAX));
@@ -1212,12 +1399,15 @@ impl Metrics {
         let est_cost_micros =
             estimate_llm_cost_micros(&bucket, input_tokens, output_tokens, cached_tokens);
         if est_cost_micros > 0 {
+            let micros_u64 = u64::try_from(est_cost_micros).unwrap_or(0);
+            self.rt_llm_cost_usd_micros_total
+                .fetch_add(micros_u64, Ordering::Relaxed);
             self.llm_cost_usd_micros
                 .get_or_create(&LlmCostLabels {
                     model: bucket.clone(),
                     stage,
                 })
-                .inc_by(u64::try_from(est_cost_micros).unwrap_or(0));
+                .inc_by(micros_u64);
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
@@ -1314,6 +1504,168 @@ impl Metrics {
             Some(now_ms().saturating_sub(last) / 1_000)
         }
     }
+
+    pub fn record_image_call(
+        &self,
+        model: &str,
+        ok: bool,
+        error_kind: Option<&'static str>,
+        duration_secs: f64,
+    ) -> i64 {
+        let bucket = bucket_model_name(model).to_owned();
+        let outcome = if ok {
+            self.rt_llm_calls_ok_total.fetch_add(1, Ordering::Relaxed);
+            OutcomeLabel::Ok
+        } else {
+            self.rt_llm_calls_error_total
+                .fetch_add(1, Ordering::Relaxed);
+            OutcomeLabel::Error
+        };
+        let req_labels = LlmRequestLabels {
+            model: bucket.clone(),
+            stage: "image",
+            outcome,
+        };
+        self.llm_requests.get_or_create(&req_labels).inc();
+        self.llm_duration
+            .get_or_create(&req_labels)
+            .observe(duration_secs.max(0.0));
+        let est_cost_micros = if ok {
+            estimate_image_cost_micros(&bucket)
+        } else {
+            0
+        };
+        if est_cost_micros > 0 {
+            let micros_u64 = u64::try_from(est_cost_micros).unwrap_or(0);
+            self.rt_llm_cost_usd_micros_total
+                .fetch_add(micros_u64, Ordering::Relaxed);
+            self.llm_cost_usd_micros
+                .get_or_create(&LlmCostLabels {
+                    model: bucket.clone(),
+                    stage: "image",
+                })
+                .inc_by(micros_u64);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
+        let (trace_id, span_id) = current_otel_trace_ids();
+        tracing::info!(
+            target: "ironscribe::llm",
+            event = "llm_call",
+            model = %bucket,
+            stage = "image",
+            ok = ok,
+            error_kind = error_kind.unwrap_or(""),
+            duration_ms = duration_ms,
+            input_tokens = 0_u32,
+            output_tokens = 0_u32,
+            cached_tokens = 0_u32,
+            reasoning_tokens = 0_u32,
+            est_cost_micros = est_cost_micros,
+            trace_id = %trace_id,
+            span_id = %span_id,
+            "image generation call"
+        );
+        est_cost_micros
+    }
+
+    #[must_use]
+    pub fn build_metrics_json(
+        &self,
+        db_ok: bool,
+        db_latency_ms: u64,
+        biz: Option<&BusinessStats>,
+        business_stats_age_s: Option<u64>,
+    ) -> MetricsJsonResponse {
+        let uptime_s = self.uptime_secs();
+        let last_tick_age_s = self.last_sweeper_tick_age_secs();
+        let sweeper_ok = if uptime_s < SWEEPER_GRACE_SECS {
+            true
+        } else {
+            last_tick_age_s.is_some_and(|age| age <= SWEEPER_STALE_SECS)
+        };
+        let consecutive_errors = self.llm_consecutive_errors();
+        let (ok, status) = if !db_ok || !sweeper_ok {
+            (0_u8, "down")
+        } else if consecutive_errors >= 5 {
+            (1_u8, "degraded")
+        } else {
+            (1_u8, "ok")
+        };
+        MetricsJsonResponse {
+            observed_at: now_ms() / 1_000,
+            uptime_s,
+            version: self.version.clone(),
+            health: MetricsJsonHealth {
+                ok,
+                status,
+                db_ok: u8::from(db_ok),
+                db_latency_ms,
+                sweeper_ok: u8::from(sweeper_ok),
+                last_sweeper_tick_age_s: last_tick_age_s,
+                llm_consecutive_errors: consecutive_errors,
+            },
+            business_stats_age_s,
+            business: biz.map(|b| MetricsJsonBusiness {
+                active_chats: b.active_chats,
+                left_chats: b.left_chats,
+                organic_active_chats: b.organic_active_chats,
+                test_active_chats: b.test_active_chats,
+                organic_chats_active_24h: b.organic_chats_active_24h,
+                organic_chats_active_7d: b.organic_chats_active_7d,
+                organic_chats_zero_turns: b.organic_chats_zero_turns,
+                total_campaigns: b.total_campaigns,
+                organic_campaigns: b.organic_campaigns,
+                total_resolved_turns: b.total_resolved_turns,
+                organic_resolved_turns: b.organic_resolved_turns,
+                open_windows: b.open_windows,
+                outbox_pending: b.outbox_pending,
+                outbox_dead: b.outbox_dead,
+            }),
+            runtime: MetricsJsonRuntime {
+                updates_total: self.rt_updates_total.load(Ordering::Relaxed),
+                commands_ok_total: self.rt_commands_ok_total.load(Ordering::Relaxed),
+                commands_error_total: self.rt_commands_error_total.load(Ordering::Relaxed),
+                turns_submitted_total: self.rt_turns_submitted_total.load(Ordering::Relaxed),
+                dice_rolls_total: self.rt_dice_rolls_total.load(Ordering::Relaxed),
+                windows_closed_ready_total: self
+                    .rt_windows_closed_ready_total
+                    .load(Ordering::Relaxed),
+                windows_closed_timeout_total: self
+                    .rt_windows_closed_timeout_total
+                    .load(Ordering::Relaxed),
+                llm_calls_ok_total: self.rt_llm_calls_ok_total.load(Ordering::Relaxed),
+                llm_calls_error_total: self.rt_llm_calls_error_total.load(Ordering::Relaxed),
+                llm_cost_usd_micros_total: self
+                    .rt_llm_cost_usd_micros_total
+                    .load(Ordering::Relaxed),
+                llm_inflight: self.rt_llm_inflight.load(Ordering::Relaxed),
+                tg_api_errors_total: self.rt_tg_api_errors_total.load(Ordering::Relaxed),
+                tg_429_total: self.rt_tg_429_total.load(Ordering::Relaxed),
+                db_busy_total: self.rt_db_busy_total.load(Ordering::Relaxed),
+                db_conflicts_total: self.rt_db_conflicts_total.load(Ordering::Relaxed),
+                polling_errors_total: self.rt_polling_errors_total.load(Ordering::Relaxed),
+            },
+            play_funnel: MetricsJsonPlayFunnel {
+                lobby_opened: self.pf_lobby_opened.load(Ordering::Relaxed),
+                campaign_started: self.pf_campaign_started.load(Ordering::Relaxed),
+                campaign_finished: self.pf_campaign_finished.load(Ordering::Relaxed),
+                campaign_abandoned: self.pf_campaign_abandoned.load(Ordering::Relaxed),
+                player_paused: self.pf_player_paused.load(Ordering::Relaxed),
+                slot_offered: self.pf_slot_offered.load(Ordering::Relaxed),
+                slot_started: self.pf_slot_started.load(Ordering::Relaxed),
+                slot_confirmed: self.pf_slot_confirmed.load(Ordering::Relaxed),
+                slot_timed_out: self.pf_slot_timed_out.load(Ordering::Relaxed),
+                item_offered: self.pf_item_offered.load(Ordering::Relaxed),
+            },
+        }
+    }
+}
+
+/// Rough per-image generation cost estimate in micro-dollars (1e-6 USD).
+#[must_use]
+pub fn estimate_image_cost_micros(_model_bucket: &str) -> i64 {
+    39_000
 }
 
 /// Bucket arbitrary model strings to keep Prometheus label cardinality bounded.
@@ -1547,6 +1899,81 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsJsonResponse {
+    pub observed_at: u64,
+    pub uptime_s: u64,
+    pub version: String,
+    pub health: MetricsJsonHealth,
+    pub business_stats_age_s: Option<u64>,
+    pub business: Option<MetricsJsonBusiness>,
+    pub runtime: MetricsJsonRuntime,
+    pub play_funnel: MetricsJsonPlayFunnel,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsJsonHealth {
+    pub ok: u8,
+    pub status: &'static str,
+    pub db_ok: u8,
+    pub db_latency_ms: u64,
+    pub sweeper_ok: u8,
+    pub last_sweeper_tick_age_s: Option<u64>,
+    pub llm_consecutive_errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsJsonBusiness {
+    pub active_chats: i64,
+    pub left_chats: i64,
+    pub organic_active_chats: i64,
+    pub test_active_chats: i64,
+    pub organic_chats_active_24h: i64,
+    pub organic_chats_active_7d: i64,
+    pub organic_chats_zero_turns: i64,
+    pub total_campaigns: i64,
+    pub organic_campaigns: i64,
+    pub total_resolved_turns: i64,
+    pub organic_resolved_turns: i64,
+    pub open_windows: i64,
+    pub outbox_pending: i64,
+    pub outbox_dead: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsJsonRuntime {
+    pub updates_total: u64,
+    pub commands_ok_total: u64,
+    pub commands_error_total: u64,
+    pub turns_submitted_total: u64,
+    pub dice_rolls_total: u64,
+    pub windows_closed_ready_total: u64,
+    pub windows_closed_timeout_total: u64,
+    pub llm_calls_ok_total: u64,
+    pub llm_calls_error_total: u64,
+    pub llm_cost_usd_micros_total: u64,
+    pub llm_inflight: u64,
+    pub tg_api_errors_total: u64,
+    pub tg_429_total: u64,
+    pub db_busy_total: u64,
+    pub db_conflicts_total: u64,
+    pub polling_errors_total: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsJsonPlayFunnel {
+    pub lobby_opened: u64,
+    pub campaign_started: u64,
+    pub campaign_finished: u64,
+    pub campaign_abandoned: u64,
+    pub player_paused: u64,
+    pub slot_offered: u64,
+    pub slot_started: u64,
+    pub slot_confirmed: u64,
+    pub slot_timed_out: u64,
+    pub item_offered: u64,
+}
+
 async fn handle_metrics(State(state): State<HttpState>) -> impl IntoResponse {
     let body = state.metrics.encode_openmetrics();
     (
@@ -1557,6 +1984,41 @@ async fn handle_metrics(State(state): State<HttpState>) -> impl IntoResponse {
         )],
         body,
     )
+}
+
+async fn handle_metrics_json(State(state): State<HttpState>) -> impl IntoResponse {
+    let t0 = Instant::now();
+    let db_ok = tokio::time::timeout(HEALTHZ_DB_TIMEOUT, state.storage.ping())
+        .await
+        .is_ok_and(|res| res.is_ok());
+    let db_latency_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = now_ms();
+    let cached_opt = {
+        let guard = state.cached_stats.read().await;
+        guard.clone()
+    };
+    let (biz, stats_age_s) = if let Some(cached) = cached_opt {
+        let age_s = now.saturating_sub(cached.generated_at_ms) / 1_000;
+        (Some(cached.stats), Some(age_s))
+    } else if db_ok {
+        match state.storage.get_business_stats(now).await {
+            Ok(summary) => {
+                state.metrics.refresh_from_stats(&summary);
+                *state.cached_stats.write().await = Some(CachedStats {
+                    stats: summary.clone(),
+                    generated_at_ms: now,
+                });
+                (Some(summary), Some(0))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let payload = state
+        .metrics
+        .build_metrics_json(db_ok, db_latency_ms, biz.as_ref(), stats_age_s);
+    (StatusCode::OK, Json(payload))
 }
 
 async fn handle_healthz(State(state): State<HttpState>) -> impl IntoResponse {
@@ -1706,6 +2168,7 @@ fn build_observability_router(
     };
     Router::new()
         .route("/metrics", get(handle_metrics))
+        .route("/metrics.json", get(handle_metrics_json))
         .route("/healthz", get(handle_healthz))
         .route("/admin/stats", get(handle_admin_stats))
         .with_state(state)
@@ -1851,6 +2314,7 @@ mod tests {
                     turns_count: 1,
                     rolls_count: 1,
                     commands_count: 1,
+                    is_test: false,
                 },
                 dnd_storage::BotChatRecord {
                     chat_id: -10099,
@@ -1863,6 +2327,7 @@ mod tests {
                     turns_count: 1,
                     rolls_count: 1,
                     commands_count: 1,
+                    is_test: false,
                 },
             ],
             llm_usage_7d: vec![dnd_storage::LlmUsageRecord {
@@ -1878,6 +2343,7 @@ mod tests {
                 cached_tokens: 0,
                 reasoning_tokens: 0,
                 est_cost_micros: 120,
+                is_test: false,
             }],
             ..Default::default()
         };
@@ -2339,5 +2805,70 @@ mod tests {
                 "PII label '{pii}' leaked into OpenMetrics output"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn metrics_json_exposes_health_organic_and_image_cost_without_pii() {
+        let m = Arc::new(Metrics::new("0.18.0", "sqlite"));
+        let cost = m.record_image_call("gemini-2.5-flash-image", true, None, 1.2);
+        assert_eq!(cost, 39_000);
+        assert_eq!(m.record_polling_error(), 1);
+        assert_eq!(m.record_polling_error(), 2);
+        m.record_update(UpdateKind::Message, ChatTypeLabel::Supergroup);
+        assert_eq!(m.record_polling_error(), 1);
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            InputSourceLabel::Callback,
+            PlayEventLabel::CampaignStarted,
+        );
+
+        let stats = BusinessStats {
+            active_chats: 10,
+            left_chats: 2,
+            organic_active_chats: 7,
+            test_active_chats: 3,
+            organic_chats_active_24h: 4,
+            organic_chats_active_7d: 6,
+            organic_chats_zero_turns: 1,
+            total_campaigns: 12,
+            organic_campaigns: 8,
+            total_resolved_turns: 40,
+            organic_resolved_turns: 25,
+            open_windows: 2,
+            outbox_pending: 1,
+            outbox_dead: 0,
+            ..Default::default()
+        };
+        let payload = m.build_metrics_json(true, 3, Some(&stats), Some(15));
+        assert_eq!(payload.health.ok, 1);
+        assert_eq!(payload.health.status, "ok");
+        assert_eq!(payload.health.db_ok, 1);
+        assert_eq!(payload.business_stats_age_s, Some(15));
+        let biz = payload.business.as_ref().unwrap();
+        assert_eq!(biz.organic_active_chats, 7);
+        assert_eq!(biz.test_active_chats, 3);
+        assert_eq!(biz.organic_campaigns, 8);
+        assert_eq!(biz.organic_resolved_turns, 25);
+        assert_eq!(payload.runtime.llm_cost_usd_micros_total, 39_000);
+        assert_eq!(payload.runtime.polling_errors_total, 3);
+        assert_eq!(payload.play_funnel.campaign_started, 1);
+
+        let down_payload = m.build_metrics_json(false, 50, None, None);
+        assert_eq!(down_payload.health.ok, 0);
+        assert_eq!(down_payload.health.status, "down");
+        assert!(down_payload.business.is_none());
+        assert!(down_payload.business_stats_age_s.is_none());
+
+        let json_str = serde_json::to_string(&payload).unwrap();
+        for pii in ["chat_id", "user_id", "title", "campaign_id", "window_id"] {
+            assert!(
+                !json_str.contains(pii),
+                "PII field '{pii}' leaked into /metrics.json"
+            );
+        }
+        let openmetrics = m.encode_openmetrics();
+        assert!(openmetrics.contains("ironscribe_tg_polling_errors_total 3"));
+        assert!(openmetrics.contains("stage=\"image\""));
     }
 }

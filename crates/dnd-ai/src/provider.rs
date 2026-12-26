@@ -194,6 +194,7 @@ impl LlmError {
 pub struct ImageGenRequest {
     pub model: String,
     pub prompt: String,
+    pub chat_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

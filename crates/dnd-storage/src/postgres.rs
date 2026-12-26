@@ -208,6 +208,7 @@ struct LlmUsageRow {
     cached_tokens: i64,
     reasoning_tokens: i64,
     est_cost_micros: i64,
+    is_test: bool,
 }
 
 impl LlmUsageRow {
@@ -225,6 +226,7 @@ impl LlmUsageRow {
             cached_tokens: self.cached_tokens,
             reasoning_tokens: self.reasoning_tokens,
             est_cost_micros: self.est_cost_micros,
+            is_test: self.is_test,
         }
     }
 }
@@ -556,11 +558,11 @@ impl Storage for PostgresStorage {
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
                  last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
-                 illustrations_enabled)
+                 illustrations_enabled, is_test)
              SELECT $2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
                     last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled,
-                    illustrations_enabled
+                    illustrations_enabled, is_test
                FROM bot_chats
               WHERE chat_id = $1
              ON CONFLICT (chat_id) DO UPDATE SET
@@ -577,7 +579,8 @@ impl Storage for PostgresStorage {
                 changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, EXCLUDED.changelog_thread_id),
                 tags_enabled = bot_chats.tags_enabled OR EXCLUDED.tags_enabled,
                 short_delivery_enabled = EXCLUDED.short_delivery_enabled,
-                illustrations_enabled = COALESCE(bot_chats.illustrations_enabled, EXCLUDED.illustrations_enabled)",
+                illustrations_enabled = COALESCE(bot_chats.illustrations_enabled, EXCLUDED.illustrations_enabled),
+                is_test = bot_chats.is_test OR EXCLUDED.is_test",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -1368,16 +1371,19 @@ impl Storage for PostgresStorage {
     ) -> Result<Vec<ActionWindow>> {
         let upper = now_ms.saturating_add(horizon_ms);
         let min_duration = horizon_ms.saturating_mul(2);
+        let live_delay: u64 = 20 * 60 * 1000;
+        let live_open_before = now_ms.saturating_sub(live_delay);
         let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
             "SELECT w.id, w.version, w.status, w.window_json::text
                FROM action_windows w
                JOIN campaigns c ON c.id = w.campaign_id
                LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
-              WHERE w.status IN ('open', 'closing')
-                AND w.status = 'open'
+              WHERE w.status = 'open'
                 AND w.deadline_ms > $1
-                AND w.deadline_ms <= $2
-                AND (w.deadline_ms - w.opens_at_ms) >= $3
+                AND (
+                    ((w.deadline_ms - w.opens_at_ms) > $3 AND w.opens_at_ms <= $4)
+                    OR ((w.deadline_ms - w.opens_at_ms) >= $3 AND w.deadline_ms <= $2)
+                )
                 AND COALESCE((w.window_json->>'reminded_before_deadline')::boolean, FALSE) = FALSE
                 AND COALESCE(bc.status, 'active') = 'active'
               ORDER BY w.deadline_ms
@@ -1386,6 +1392,7 @@ impl Storage for PostgresStorage {
         .bind(to_i64(now_ms)?)
         .bind(to_i64(upper)?)
         .bind(to_i64(min_duration)?)
+        .bind(to_i64(live_open_before)?)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::new();
@@ -1393,9 +1400,10 @@ impl Storage for PostgresStorage {
             match serde_json::from_str::<ActionWindow>(&json) {
                 Ok(w) => {
                     let w = sync_window_columns(w, ver, &status);
-                    if !w.reminded_before_deadline
-                        && w.deadline_ms.saturating_sub(w.opens_at_ms) >= min_duration
-                    {
+                    let duration = w.deadline_ms.saturating_sub(w.opens_at_ms);
+                    let long_due = duration > min_duration && w.opens_at_ms <= live_open_before;
+                    let short_due = duration >= min_duration && w.deadline_ms <= upper;
+                    if !w.reminded_before_deadline && (long_due || short_due) {
                         out.push(w);
                     }
                 }
@@ -1759,9 +1767,14 @@ impl Storage for PostgresStorage {
             total_chats: i64,
             active_chats: i64,
             left_chats: i64,
+            organic_active_chats: i64,
+            test_active_chats: i64,
             chats_active_24h: i64,
             chats_active_7d: i64,
+            organic_chats_active_24h: i64,
+            organic_chats_active_7d: i64,
             chats_zero_turns: i64,
+            organic_chats_zero_turns: i64,
             total_turns: i64,
             total_rolls: i64,
         }
@@ -1777,6 +1790,7 @@ impl Storage for PostgresStorage {
             turns_count: i64,
             rolls_count: i64,
             commands_count: i64,
+            is_test: bool,
         }
         #[derive(sqlx::FromRow)]
         struct CampRow {
@@ -1788,6 +1802,12 @@ impl Storage for PostgresStorage {
             turn: i32,
             updated_at: String,
             chat_title: Option<String>,
+            is_test: bool,
+        }
+        #[derive(sqlx::FromRow)]
+        struct OrganicCampAggRow {
+            organic_campaigns: i64,
+            organic_resolved_turns: i64,
         }
 
         let day_ms: u64 = 86_400_000;
@@ -1798,9 +1818,14 @@ impl Storage for PostgresStorage {
             "SELECT COUNT(*)::bigint AS total_chats,
                     COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0)::bigint AS active_chats,
                     COALESCE(SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END), 0)::bigint AS left_chats,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND NOT is_test THEN 1 ELSE 0 END), 0)::bigint AS organic_active_chats,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND is_test THEN 1 ELSE 0 END), 0)::bigint AS test_active_chats,
                     COALESCE(SUM(CASE WHEN status = 'active' AND last_activity_ms >= $1 THEN 1 ELSE 0 END), 0)::bigint AS chats_active_24h,
                     COALESCE(SUM(CASE WHEN status = 'active' AND last_activity_ms >= $2 THEN 1 ELSE 0 END), 0)::bigint AS chats_active_7d,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND NOT is_test AND last_activity_ms >= $1 THEN 1 ELSE 0 END), 0)::bigint AS organic_chats_active_24h,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND NOT is_test AND last_activity_ms >= $2 THEN 1 ELSE 0 END), 0)::bigint AS organic_chats_active_7d,
                     COALESCE(SUM(CASE WHEN status = 'active' AND turns_count = 0 THEN 1 ELSE 0 END), 0)::bigint AS chats_zero_turns,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND NOT is_test AND turns_count = 0 THEN 1 ELSE 0 END), 0)::bigint AS organic_chats_zero_turns,
                     COALESCE(SUM(turns_count), 0)::bigint AS total_turns,
                     COALESCE(SUM(rolls_count), 0)::bigint AS total_rolls
                FROM bot_chats",
@@ -1814,9 +1839,14 @@ impl Storage for PostgresStorage {
             total_chats: agg.total_chats,
             active_chats: agg.active_chats,
             left_chats: agg.left_chats,
+            organic_active_chats: agg.organic_active_chats,
+            test_active_chats: agg.test_active_chats,
             chats_active_24h: agg.chats_active_24h,
             chats_active_7d: agg.chats_active_7d,
+            organic_chats_active_24h: agg.organic_chats_active_24h,
+            organic_chats_active_7d: agg.organic_chats_active_7d,
             chats_zero_turns: agg.chats_zero_turns,
+            organic_chats_zero_turns: agg.organic_chats_zero_turns,
             total_turns: agg.total_turns,
             total_rolls: agg.total_rolls,
             chats_truncated: agg.total_chats > 200,
@@ -1825,7 +1855,7 @@ impl Storage for PostgresStorage {
 
         let rows = sqlx::query_as::<_, ChatRow>(
             "SELECT chat_id, chat_type, title, status, added_at_ms, last_activity_ms,
-                    left_at_ms, turns_count, rolls_count, commands_count
+                    left_at_ms, turns_count, rolls_count, commands_count, is_test
                FROM bot_chats
               ORDER BY last_activity_ms DESC
               LIMIT 200",
@@ -1845,6 +1875,7 @@ impl Storage for PostgresStorage {
                 turns_count: r.turns_count,
                 rolls_count: r.rolls_count,
                 commands_count: r.commands_count,
+                is_test: r.is_test,
             });
         }
 
@@ -1855,6 +1886,17 @@ impl Storage for PostgresStorage {
             sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(turn), 0)::bigint FROM campaigns")
                 .fetch_one(&self.pool)
                 .await?;
+        let organic_camp = sqlx::query_as::<_, OrganicCampAggRow>(
+            "SELECT COUNT(*)::bigint AS organic_campaigns,
+                    COALESCE(SUM(CASE WHEN c.turn > 1 THEN c.turn - 1 ELSE 0 END), 0)::bigint AS organic_resolved_turns
+               FROM campaigns c
+               LEFT JOIN bot_chats b ON b.chat_id = c.telegram_chat_id
+              WHERE COALESCE(b.is_test, FALSE) = FALSE",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        stats.organic_campaigns = organic_camp.organic_campaigns;
+        stats.organic_resolved_turns = organic_camp.organic_resolved_turns;
         stats.open_windows = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM action_windows WHERE status IN ('open', 'closing')",
         )
@@ -1881,7 +1923,8 @@ impl Storage for PostgresStorage {
             "SELECT c.id, c.telegram_chat_id, c.name, c.settings_json::text AS settings_json,
                     c.members_json::text AS members_json, c.turn,
                     to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at,
-                    b.title AS chat_title
+                    b.title AS chat_title,
+                    COALESCE(b.is_test, FALSE) AS is_test
                FROM campaigns c
                LEFT JOIN bot_chats b ON b.chat_id = c.telegram_chat_id
               ORDER BY c.updated_at DESC
@@ -1906,6 +1949,7 @@ impl Storage for PostgresStorage {
                 members_count,
                 ruleset,
                 updated_at: cr.updated_at,
+                is_test: cr.is_test,
             });
         }
         stats.llm_usage_7d = self.get_llm_usage_summary(7).await?;
@@ -2349,7 +2393,8 @@ impl Storage for PostgresStorage {
             .to_string();
         let rows = sqlx::query_as::<_, LlmUsageRow>(
             "SELECT u.chat_id, bc.title AS chat_title, u.day_utc, u.model, u.stage, u.calls, u.errors,
-                    u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens, u.est_cost_micros
+                    u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens, u.est_cost_micros,
+                    COALESCE(bc.is_test, FALSE) AS is_test
                FROM llm_usage_daily u
                LEFT JOIN bot_chats bc ON bc.chat_id = u.chat_id
               WHERE u.day_utc >= $1
@@ -2522,6 +2567,22 @@ impl Storage for PostgresStorage {
         .bind(enabled)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn set_chat_is_test(&self, chat_id: i64, is_test: bool) -> Result<()> {
+        sqlx::query("UPDATE bot_chats SET is_test = $2 WHERE chat_id = $1")
+            .bind(chat_id)
+            .bind(is_test)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_all_test_chats(&self) -> Result<()> {
+        sqlx::query("UPDATE bot_chats SET is_test = FALSE WHERE is_test = TRUE")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

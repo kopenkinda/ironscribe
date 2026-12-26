@@ -565,7 +565,40 @@ pub(super) async fn handle_callback(
         return true;
     }
     let Some(slot) = window.slots.get(&user) else {
-        answer_toast(bot, ctx, q, "Вы не участвуете в текущей партии.", false).await;
+        if campaign.members.contains_key(&user) {
+            answer_toast(
+                bot,
+                ctx,
+                q,
+                "Ваш герой сейчас на паузе (/resume) или не участвует в этом окне.",
+                false,
+            )
+            .await;
+        } else if target.chat_id.0 < 0 {
+            if campaign.members.len() >= crate::bot::MAX_GROUP_PARTY_SIZE {
+                answer_toast(bot, ctx, q, "В этой партии уже максимум героев.", false).await;
+            } else {
+                answer_toast(
+                    bot,
+                    ctx,
+                    q,
+                    "Выберите героя на карточке в чате, чтобы вступить в ход.",
+                    false,
+                )
+                .await;
+                crate::bot::send_one_tap_join_prompt(
+                    bot,
+                    ctx,
+                    target,
+                    &campaign,
+                    now,
+                    Some(msg.id),
+                )
+                .await;
+            }
+        } else {
+            answer_toast(bot, ctx, q, "Вы не участвуете в текущей партии.", false).await;
+        }
         return true;
     };
     let Ok(party) = storage.list_characters(&campaign.id).await else {

@@ -132,6 +132,10 @@ struct Cli {
     #[arg(long, env = "LIVE_ILLUSTRATED_CHAT_IDS", allow_hyphen_values = true)]
     live_illustrated_chat_ids: Option<String>,
 
+    /// Comma-separated Telegram chat IDs marked as internal/test traffic (`is_test = true`).
+    #[arg(long, env = "TEST_CHAT_IDS", allow_hyphen_values = true)]
+    test_chat_ids: Option<String>,
+
     /// Optional OpenAI-compatible image model for `LIVE_ILLUSTRATED_CHAT_IDS` (e.g. `gemini-2.5-flash-image`).
     #[arg(long, env = "LLM_MODEL_IMAGE")]
     llm_model_image: Option<String>,
@@ -286,6 +290,7 @@ fn classify_db_err(err: &StorageError) -> (bool, bool) {
 struct InstrumentedStorage {
     inner: Arc<dyn Storage>,
     metrics: Arc<Metrics>,
+    test_chat_ids: std::collections::HashSet<i64>,
 }
 
 impl InstrumentedStorage {
@@ -703,13 +708,17 @@ impl Storage for InstrumentedStorage {
         now_ms: u64,
     ) -> dnd_storage::Result<()> {
         let t0 = Instant::now();
-        self.observe(
+        let res = self.observe(
             "upsert_bot_chat",
             t0,
             self.inner
                 .upsert_bot_chat(chat_id, chat_type, title, status, now_ms)
                 .await,
-        )
+        );
+        if res.is_ok() && self.test_chat_ids.contains(&chat_id) {
+            let _ = self.inner.set_chat_is_test(chat_id, true).await;
+        }
+        res
     }
     async fn increment_chat_activity(
         &self,
@@ -1059,6 +1068,22 @@ impl Storage for InstrumentedStorage {
                 .await,
         )
     }
+    async fn set_chat_is_test(&self, chat_id: i64, is_test: bool) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "set_chat_is_test",
+            t0,
+            self.inner.set_chat_is_test(chat_id, is_test).await,
+        )
+    }
+    async fn clear_all_test_chats(&self) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "clear_all_test_chats",
+            t0,
+            self.inner.clear_all_test_chats().await,
+        )
+    }
     async fn try_claim_campaign_illustration(
         &self,
         campaign_id: &CampaignId,
@@ -1341,6 +1366,83 @@ fn classify_llm_error_kind(err: &LlmError) -> &'static str {
     }
 }
 
+struct InstrumentedImageGenerator {
+    inner: Arc<OpenAiCompatibleProvider>,
+    metrics: Arc<Metrics>,
+    usage_tx: mpsc::Sender<LlmUsageRecord>,
+}
+
+#[async_trait]
+impl dnd_ai::provider::ImageGenerator for InstrumentedImageGenerator {
+    async fn generate_image(
+        &self,
+        request: dnd_ai::provider::ImageGenRequest,
+    ) -> Result<dnd_ai::provider::GeneratedImage, LlmError> {
+        let model = request.model.clone();
+        let chat_id = request.chat_id.unwrap_or(0);
+        let t0 = Instant::now();
+        let span = tracing::info_span!(
+            "llm.image",
+            model = %model,
+            stage = "image",
+            chat_id = dnd_telemetry::redact_chat_id_for_log(chat_id),
+            otel.status_code = tracing::field::Empty,
+        );
+        let metrics = self.metrics.clone();
+        let usage_tx = self.usage_tx.clone();
+        let inner = &self.inner;
+        async move {
+            let res = inner.generate_image(request).await;
+            let elapsed = t0.elapsed().as_secs_f64();
+            let day_utc = Utc::now().format("%Y-%m-%d").to_string();
+            let bucket = dnd_telemetry::bucket_model_name(&model).to_owned();
+            match &res {
+                Ok(_) => {
+                    let est_cost_micros = metrics.record_image_call(&model, true, None, elapsed);
+                    let _ = usage_tx.try_send(LlmUsageRecord {
+                        chat_id,
+                        chat_title: None,
+                        day_utc,
+                        model: bucket,
+                        stage: "image".to_owned(),
+                        calls: 1,
+                        errors: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_tokens: 0,
+                        reasoning_tokens: 0,
+                        est_cost_micros,
+                        is_test: false,
+                    });
+                }
+                Err(err) => {
+                    tracing::Span::current().record("otel.status_code", "ERROR");
+                    let err_kind = classify_llm_error_kind(err);
+                    let _ = metrics.record_image_call(&model, false, Some(err_kind), elapsed);
+                    let _ = usage_tx.try_send(LlmUsageRecord {
+                        chat_id,
+                        chat_title: None,
+                        day_utc,
+                        model: bucket,
+                        stage: "image".to_owned(),
+                        calls: 1,
+                        errors: 1,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_tokens: 0,
+                        reasoning_tokens: 0,
+                        est_cost_micros: 0,
+                        is_test: false,
+                    });
+                }
+            }
+            res
+        }
+        .instrument(span)
+        .await
+    }
+}
+
 struct InstrumentedLlmProvider {
     inner: Arc<OpenAiCompatibleProvider>,
     metrics: Arc<Metrics>,
@@ -1410,6 +1512,7 @@ impl LlmProvider for InstrumentedLlmProvider {
                         cached_tokens: i64::from(resp.cached_tokens),
                         reasoning_tokens: i64::from(resp.reasoning_tokens),
                         est_cost_micros,
+                        is_test: false,
                     });
                 }
                 Err(err) => {
@@ -1439,6 +1542,7 @@ impl LlmProvider for InstrumentedLlmProvider {
                         cached_tokens: 0,
                         reasoning_tokens: 0,
                         est_cost_micros: 0,
+                        is_test: false,
                     });
                 }
             }
@@ -1601,15 +1705,31 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         "Starting ironscribe"
     );
 
+    let test_chat_ids = parse_chat_id_list("TEST_CHAT_IDS", cli.test_chat_ids.as_deref())?;
+    let test_chat_id_set: std::collections::HashSet<i64> = test_chat_ids.iter().copied().collect();
+
     let metrics = Arc::new(Metrics::new(&version, &cli.database_backend));
     let raw_storage =
         dnd_storage::connect(&cli.database_backend, cli.database_url.expose_secret()).await?;
     let storage: Arc<dyn Storage> = Arc::new(InstrumentedStorage {
         inner: raw_storage,
         metrics: metrics.clone(),
+        test_chat_ids: test_chat_id_set,
     });
     storage.migrate().await?;
     info!("Database migrations complete");
+
+    if cli.test_chat_ids.is_some() {
+        if let Err(err) = storage.clear_all_test_chats().await {
+            warn!(error = %err, "failed to reset previous test chat flags");
+        }
+        for &chat_id in &test_chat_ids {
+            if let Err(err) = storage.set_chat_is_test(chat_id, true).await {
+                warn!(error = %err, "failed to mark configured test chat id");
+            }
+        }
+        info!(count = test_chat_ids.len(), "Synced configured test chats");
+    }
 
     if cli.migrate_only {
         let _ = storage.close().await;
@@ -1659,7 +1779,7 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
     let default_llm: Arc<dyn LlmProvider> = Arc::new(InstrumentedLlmProvider {
         inner: raw_llm.clone(),
         metrics: metrics.clone(),
-        usage_tx,
+        usage_tx: usage_tx.clone(),
     });
     let (byok_enabled, byok_cipher) = if cli.byok_enabled {
         if let Some(master) = cli.byok_master_key.as_ref() {
@@ -1768,7 +1888,7 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let mut ctx = BotContext::new(coordinator, metrics)
+    let mut ctx = BotContext::new(coordinator, metrics.clone())
         .with_donate_url(cli.donate_url)
         .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
         .with_monetization(monetization)
@@ -1783,9 +1903,17 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
             model = %image_model,
             "Enabling background live AI scene illustrations for allowlisted chats"
         );
+        let image_gen: Arc<dyn dnd_ai::provider::ImageGenerator> =
+            Arc::new(InstrumentedImageGenerator {
+                inner: raw_llm,
+                metrics,
+                usage_tx,
+            });
         ctx = ctx
             .with_live_illustrated_chats(live_illustrated_chat_ids)
-            .with_image_generator(raw_llm, image_model);
+            .with_image_generator(image_gen, image_model);
+    } else {
+        drop(usage_tx);
     }
     let ctx = Arc::new(ctx);
 

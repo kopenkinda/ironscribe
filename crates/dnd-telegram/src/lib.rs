@@ -163,8 +163,10 @@ pub async fn observe_tg<T>(
     method: &'static str,
     fut: impl Future<Output = ResponseResult<T>>,
 ) -> ResponseResult<T> {
+    use tracing::Instrument as _;
+    let span = tracing::info_span!("tg.api", method = method);
     let t0 = Instant::now();
-    let res = fut.await;
+    let res = fut.instrument(span).await;
     let elapsed = t0.elapsed().as_secs_f64();
     let is_429 = matches!(&res, Err(RequestError::RetryAfter(_)));
     metrics.record_tg_api(method, res.is_ok(), elapsed, is_429);
