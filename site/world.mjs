@@ -1304,6 +1304,67 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     });
   }
 
+  /* bat wings by night: an arm, four fingers and a skin stretched between them, drawn flat and then cupped */
+  const SHOULDER = [0, 0], ELBOW = [1.5, 4.6], WRIST = [4.3, 8.8];
+  const between = ([a, b], [c, d], t) => [mix(a, c, t), mix(b, d, t)];
+  const arm = (t) => (t < 0.5 ? between(WRIST, ELBOW, t * 2) : between(ELBOW, SHOULDER, t * 2 - 1));
+  const finger = (x, y, bend) => (t) => {
+    const [px, py] = between(WRIST, [x, y], t);
+    const out = sin(t * PI) * bend;
+    return [px + (WRIST[1] - y) * out, py + (x - WRIST[0]) * out];
+  };
+  const fingers = [finger(12.6, 11.6, 0.12), finger(12.2, 6.4, 0.12), finger(8.9, 4.2, 0.1), finger(5, 3.5, 0.06)];
+  const skin = (a, b, scallop) => {
+    const g = new T.PlaneGeometry(1, 1, 12, 14);
+    const { position: p } = g.attributes;
+    for (let i = 0; i < p.count; i++) {
+      const u = p.getX(i) + 0.5;
+      const v = 0.5 - p.getY(i);
+      const [x, y] = between(between(a(v), b(v), u), WRIST, sin(u * PI) * scallop * v);
+      p.setXYZ(i, x, y, -sin(u * PI) * v * 0.5);
+    }
+    return g;
+  };
+  materials.skin = new T.MeshLambertMaterial({ color: "#8c3145", emissive: "#5a1420", emissiveIntensity: 0.35, side: T.DoubleSide });
+  materials.knuckle = new T.MeshLambertMaterial({ color: "#5b3b4c" });
+  const batWings = [-1, 1].map((s) => {
+    const k = new Kit();
+    const limb = (path, from, to, steps) => {
+      for (let i = 0; i < steps; i++) {
+        const [a, b] = [path(i / steps), path((i + 1) / steps)];
+        const [r0, r1] = [mix(from, to, i / steps), mix(from, to, (i + 1) / steps)];
+        k.tube("knuckle", r0, hypot(b[0] - a[0], b[1] - a[1]), a[0], a[1], 0, { top: r1 / r0, seg: 10, rot: [0, 0, Math.atan2(a[0] - b[0], b[1] - a[1])] });
+        k.bead("knuckle", r1, ...b, 0);
+      }
+    };
+    limb(arm, 0.3, 0.42, 2);
+    k.bead("knuckle", 0.4, ...WRIST, 0);
+    k.tube("bone", 0.2, 1.5, WRIST[0] - 0.1, WRIST[1] + 0.2, 0, { top: 0.05, seg: 12, rot: [0.3, 0, 0.35] });
+    for (const f of fingers) {
+      limb(f, 0.24, 0.07, 7);
+      k.bead("bone", 0.13, ...f(1), 0, 1.4);
+    }
+    fingers.forEach((f, i) => k.add("skin", skin(f, fingers[i + 1] ?? arm, i < 3 ? 0.24 : 0.3), [0, 0, 0]));
+    k.add("skin", skin(arm, (t) => between(WRIST, SHOULDER, t), 0), [0, 0, 0]);
+    const wing = k.build(materials);
+    for (const mesh of wing.children) {
+      const p = mesh.geometry.attributes.position;
+      for (let i = 0; i < p.count; i++) p.setZ(i, p.getZ(i) + (p.getX(i) / 12) ** 2 * 1.6);
+      mesh.geometry.computeVertexNormals();
+      mesh.castShadow = false; // the shadows are not redrawn for every beat
+    }
+    wing.position.set(s * 11, -1, -3.6);
+    scene.add(wing);
+    return wing;
+  });
+  function poseBatWings(open, flap) {
+    batWings.forEach((wing, side) => {
+      const s = side ? 1 : -1;
+      wing.scale.set(s * open, open, open);
+      wing.rotation.set(0, 0, s * (0.16 + flap * 0.05 + (1 - open) * 0.5));
+    });
+  }
+
   /* light shafts */
   const rayTex = canvasTexture(64, 256, (g) => {
     const v = g.createLinearGradient(0, 0, 0, 256);
@@ -1378,7 +1439,6 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     moteMat.color.lerpColors(...pairs.mote, t);
     rainMat.opacity = 0.34 * (1 - t);
     rain.visible = t < 0.98 && !calm;
-    wings.forEach((w) => (w.visible = t > 0.02));
     table.position.y = mix(0, -46, t * t);
     renderer.toneMappingExposure = mix(1.15, 0.92, t);
     dieMat.map = dieMap(t > 0.5);
@@ -1439,7 +1499,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     // Ease in, but never lag on the way back, or the clouds and candles would cover the phone.
     lit = min(stage.lit, lit + (stage.lit - lit) * k);
     const onPhone = ((22 * W) / (1.7 * stage.width)) * mix(4, 1, open);
-    const inWorld = (L("w") + dawnHero * 5) * mix(1, L("w") > 20 ? 0.8 : 0.62, portrait);
+    const inWorld = (L("w") + (1 - min(1, at)) * 5) * mix(1, L("w") > 20 ? 0.8 : 0.62, portrait);
     const wide = onPhone ** (1 - enter) * inWorld ** enter;
     // Rise over the rooftops while travelling between two stops.
     const hop = i > 0 && i < 5 ? sin(f * PI) : 0;
@@ -1516,7 +1576,13 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     }
     const t = ease(dawnAt);
     moteMat.opacity = mix(0.28, 0.85, t);
-    if (t > 0.02) poseWings(ease(clamp(dawnAt * 1.5 - 0.5)), calm ? 0 : sin(secs * 1.1) * 0.9);
+    // One pair folds away before the other grows.
+    const bat = 1 - ease(clamp(dawnAt * 2.5));
+    const feathered = ease(clamp(dawnAt * 2.5 - 1));
+    batWings.forEach((w) => (w.visible = bat > 0));
+    wings.forEach((w) => ((w.visible = feathered > 0), w.scale.setScalar(feathered || 1)));
+    if (bat > 0) poseBatWings(bat, calm ? 0 : sin(secs * 1.3));
+    if (feathered > 0) poseWings(ease(clamp(dawnAt * 1.5 - 0.5)), calm ? 0 : sin(secs * 1.1) * 0.9);
     table.visible = lit > 0.01 && t < 0.98;
     boards.material.opacity = core.opacity = lit;
     for (const name of Object.keys(props)) props[name].color.copy(materials[name].color).multiplyScalar(lit);
