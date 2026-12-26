@@ -18,7 +18,7 @@ const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_SUCCESS_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_GENERATED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-const IMAGE_REQUEST_TIMEOUT_SECS: u64 = 25;
+const IMAGE_REQUEST_TIMEOUT_SECS: u64 = 65;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
