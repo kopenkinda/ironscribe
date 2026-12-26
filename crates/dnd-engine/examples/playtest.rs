@@ -324,7 +324,7 @@ fn action(scene: &str, starter: bool, player: usize) -> &'static str {
     }
     [
         "Делаю шаг к цели отряда. Если кто-то мешает, пытаюсь обезвредить его и двигаюсь дальше.",
-        "Использую детали, которые только что описал мастер, чтобы найти обход или дать союзнику преимущество.",
+        "Осматриваю ближайший проход и укрытия в этой сцене, чтобы провести отряд в обход и подстраховать первого героя.",
         "Прикрываю товарищей и стараюсь сорвать ближайшую угрозу, пока мы продвигаемся к цели.",
     ][player]
 }
@@ -379,7 +379,21 @@ async fn play_window(
                 SubmitOutcome::ActionRecorded { action_rev, .. } => action_rev,
                 SubmitOutcome::QuestionAnswered { answer } => {
                     emit(&json!({"kind": "answer", "hero": hero.name, "text": answer}));
-                    return Err("мастер ответил на заявленное действие как на вопрос".into());
+                    let followup = "Действую сразу по первому заметному ориентиру в сцене, не теряя темпа, и прикрываю товарища.";
+                    emit(&json!({"kind": "action", "hero": hero.name, "text": followup}));
+                    *message += 1;
+                    match engine
+                        .submit_action(id, user, followup.into(), *message, *now)
+                        .await?
+                    {
+                        SubmitOutcome::ActionRecorded { action_rev, .. } => action_rev,
+                        SubmitOutcome::QuestionAnswered { answer } => {
+                            emit(&json!({"kind": "answer", "hero": hero.name, "text": answer}));
+                            return Err(
+                                "мастер ответил на заявленное действие как на вопрос".into()
+                            );
+                        }
+                    }
                 }
             };
             let lock = engine
