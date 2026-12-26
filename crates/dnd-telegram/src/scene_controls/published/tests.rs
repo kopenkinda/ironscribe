@@ -579,4 +579,42 @@ async fn more_menu_recomputes_dynamic_ally_plan() {
                 .is_some_and(|t| t.starts_with("Помочь"))
         });
     assert!(has_help, "{extra:?}");
+    assert!(
+        !api.ctx
+            .metrics
+            .encode_openmetrics()
+            .contains("event=\"ItemOffered\""),
+        "no item buttons were offered, so ItemOffered series must stay absent"
+    );
+}
+
+#[test]
+fn count_item_actions_tracks_requires_item_only() {
+    let base = SceneAction {
+        id: "scout".into(),
+        label: "Осмотреться".into(),
+        category: SceneActionCategory::PrimaryPath,
+        effect_tag: "scout".into(),
+        source_id: "src:1".into(),
+        allowed_users: Vec::new(),
+        fallback_path: None,
+        one_shot: false,
+        no_risk: false,
+        urgent_defense: false,
+        condition_version: 1,
+        price_label: None,
+        expires_after_window: false,
+        action_text: "Осматриваюсь".into(),
+        requires_item: None,
+        requires_min_charges: 0,
+        requires_spirit_present: false,
+        quick_check: None,
+    };
+    let mut item_action = base.clone();
+    item_action.id = "potion".into();
+    item_action.requires_item = Some("potion".into());
+    item_action.requires_min_charges = 1;
+
+    assert_eq!(count_item_actions(std::slice::from_ref(&base)), 0);
+    assert_eq!(count_item_actions(&[base, item_action]), 1);
 }

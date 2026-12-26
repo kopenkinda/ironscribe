@@ -617,6 +617,14 @@ impl Storage for InstrumentedStorage {
         let t0 = Instant::now();
         self.observe("put_ui_callback", t0, self.inner.put_ui_callback(cb).await)
     }
+    async fn insert_ui_callback_if_absent(&self, cb: &UiCallback) -> dnd_storage::Result<bool> {
+        let t0 = Instant::now();
+        self.observe(
+            "insert_ui_callback_if_absent",
+            t0,
+            self.inner.insert_ui_callback_if_absent(cb).await,
+        )
+    }
     async fn get_ui_callback(
         &self,
         token: &str,

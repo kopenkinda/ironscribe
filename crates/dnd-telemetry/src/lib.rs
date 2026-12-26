@@ -364,6 +364,8 @@ pub enum PlayEventLabel {
     CampaignStarted,
     CampaignFinished,
     CampaignPaused,
+    PlayerPaused,
+    CampaignAbandoned,
     SceneDelivered,
     FinaleDelivered,
     DeliveryFailed,
@@ -376,6 +378,8 @@ pub enum PlayEventLabel {
     ProposalOffered,
     ProposalSelected,
     ItemSpent,
+    /// Counts delivered item-button impressions (not unique offers).
+    ItemOffered,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -383,6 +387,8 @@ pub enum PostKindLabel {
     Start,
     LocationEntry,
     TurnOutcome,
+    Reward,
+    Rest,
     UrgentCombat,
     Twist,
     Vote,
@@ -2235,6 +2241,25 @@ mod tests {
             PlayEventLabel::ProposalOffered,
             0,
         );
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            InputSourceLabel::TextReply,
+            PlayEventLabel::PlayerPaused,
+        );
+        m.record_play_event(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            InputSourceLabel::System,
+            PlayEventLabel::CampaignAbandoned,
+        );
+        m.record_play_event_by(
+            GameModeLabel::D20,
+            PartySizeLabel::Duo,
+            InputSourceLabel::Callback,
+            PlayEventLabel::ItemOffered,
+            0,
+        );
 
         m.record_post_budget(
             GameModeLabel::D20,
@@ -2250,6 +2275,16 @@ mod tests {
             GameModeLabel::D20,
             PostKindLabel::TurnOutcome,
             PostBudgetOutcomeLabel::Clamped,
+        );
+        m.record_post_budget(
+            GameModeLabel::D20,
+            PostKindLabel::Reward,
+            PostBudgetOutcomeLabel::WithinBudget,
+        );
+        m.record_post_budget(
+            GameModeLabel::D20,
+            PostKindLabel::Rest,
+            PostBudgetOutcomeLabel::WithinBudget,
         );
 
         m.record_photo_outcome(
@@ -2290,8 +2325,13 @@ mod tests {
         assert!(!openmetrics.contains("party_size=\"Solo\",stage=\"UiReply\""));
         // -0.5 clamped to 0.0: no negative value leaked into the sum.
         assert!(!openmetrics.contains("-0.5"));
-        // Zero-count event created no series.
+        // Zero-count events created no series.
         assert!(!openmetrics.contains("event=\"ProposalOffered\""));
+        assert!(!openmetrics.contains("event=\"ItemOffered\""));
+        assert!(openmetrics.contains("event=\"PlayerPaused\""));
+        assert!(openmetrics.contains("event=\"CampaignAbandoned\""));
+        assert!(openmetrics.contains("kind=\"Reward\""));
+        assert!(openmetrics.contains("kind=\"Rest\""));
 
         for pii in ["chat_id", "user_id", "campaign_id", "window_id"] {
             assert!(

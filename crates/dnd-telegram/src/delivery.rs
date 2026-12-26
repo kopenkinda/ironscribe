@@ -56,6 +56,65 @@ pub(crate) async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> 
             .map_or(true, |s| s.short_delivery_enabled)
 }
 
+pub(crate) async fn record_campaign_abandoned_once(
+    storage: &Arc<dyn dnd_storage::Storage>,
+    metrics: &dnd_telemetry::Metrics,
+    campaign_id: &CampaignId,
+    party: dnd_telemetry::PartySizeLabel,
+    source: dnd_telemetry::InputSourceLabel,
+) {
+    let token = format!("abandoned:{}", campaign_id.0);
+    let now = now_ms();
+    let marker = UiCallback {
+        token,
+        campaign_id: campaign_id.clone(),
+        user_id: SHARED_BUTTON_USER,
+        action_kind: "telemetry_abandoned".to_owned(),
+        payload: serde_json::Value::Null,
+        expires_at_ms: now.saturating_add(365 * 24 * 60 * 60 * 1_000),
+    };
+    if matches!(
+        storage.insert_ui_callback_if_absent(&marker).await,
+        Ok(true)
+    ) {
+        metrics.record_play_event(
+            dnd_telemetry::GameModeLabel::D20,
+            party,
+            source,
+            dnd_telemetry::PlayEventLabel::CampaignAbandoned,
+        );
+    }
+}
+
+pub(crate) async fn abandon_chat_and_mark_left(
+    storage: &Arc<dyn dnd_storage::Storage>,
+    metrics: &dnd_telemetry::Metrics,
+    chat_id: i64,
+) {
+    if let Ok(Some(camp)) = storage.get_campaign_by_chat(chat_id).await {
+        let closed = storage
+            .close_open_windows_for_campaign(&camp.id)
+            .await
+            .unwrap_or(0);
+        let was_paused_unfinished = closed == 0
+            && crate::bot::unfinished_paused_campaign_party(storage, chat_id)
+                .await
+                .is_some();
+        if closed > 0 || was_paused_unfinished {
+            record_campaign_abandoned_once(
+                storage,
+                metrics,
+                &camp.id,
+                dnd_telemetry::PartySizeLabel::from_count(camp.members.len()),
+                dnd_telemetry::InputSourceLabel::System,
+            )
+            .await;
+        }
+    }
+    let _ = storage.mark_chat_left(chat_id).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_short_start(
     bot: &TgBot,
     target: ChatTarget,
@@ -64,6 +123,7 @@ async fn send_short_start(
     window: &ActionWindow,
     is_private: bool,
     keyboard: InlineKeyboardMarkup,
+    item_offers: u64,
 ) -> ResponseResult<()> {
     let player_intro = ctx
         .coordinator
@@ -113,6 +173,13 @@ async fn send_short_start(
         crate::active_party_size(window),
         dnd_telemetry::InputSourceLabel::System,
         dnd_telemetry::PlayEventLabel::SceneDelivered,
+    );
+    ctx.metrics.record_play_event_by(
+        dnd_telemetry::GameModeLabel::D20,
+        crate::active_party_size(window),
+        dnd_telemetry::InputSourceLabel::System,
+        dnd_telemetry::PlayEventLabel::ItemOffered,
+        item_offers,
     );
     crate::illustrations::decorate_opening(
         ctx,
@@ -255,13 +322,28 @@ pub(crate) async fn send_started_oneshot(
         .list_characters(&campaign.id)
         .await
         .unwrap_or_default();
-    if let Some(actions) =
-        crate::scene_controls::published::publish_keyboard(ctx, window, &chars, None).await
+    let mut item_offers = 0u64;
+    if let Some((actions, offers)) =
+        crate::scene_controls::published::publish_keyboard_with_item_count(
+            ctx, window, &chars, None,
+        )
+        .await
     {
         keyboard.inline_keyboard.extend(actions.inline_keyboard);
+        item_offers = offers;
     }
     if is_short_delivery_active(ctx, target.chat_id.0).await {
-        return send_short_start(bot, target, ctx, campaign, window, is_private, keyboard).await;
+        return send_short_start(
+            bot,
+            target,
+            ctx,
+            campaign,
+            window,
+            is_private,
+            keyboard,
+            item_offers,
+        )
+        .await;
     }
     let mut blocks = vec![format!(
         "<b>Приключение «{}» началось.</b>",
@@ -329,6 +411,13 @@ pub(crate) async fn send_started_oneshot(
         crate::active_party_size(window),
         dnd_telemetry::InputSourceLabel::System,
         dnd_telemetry::PlayEventLabel::SceneDelivered,
+    );
+    ctx.metrics.record_play_event_by(
+        dnd_telemetry::GameModeLabel::D20,
+        crate::active_party_size(window),
+        dnd_telemetry::InputSourceLabel::System,
+        dnd_telemetry::PlayEventLabel::ItemOffered,
+        item_offers,
     );
     Ok(())
 }
@@ -435,6 +524,7 @@ pub(crate) async fn send_resolution_parts(
         .await;
     }
     let chunks = format_resolution_chunks(res, is_private);
+    let mut action_item_offers = 0u64;
     let action_keyboard = if start_part == 0
         && !res.is_campaign_finished
         && let Some(next) = &res.next_window
@@ -448,13 +538,17 @@ pub(crate) async fn send_resolution_parts(
             .list_characters(&next.campaign_id)
             .await
             .unwrap_or_default();
-        crate::scene_controls::published::publish_keyboard(
+        crate::scene_controls::published::publish_keyboard_with_item_count(
             ctx,
             next,
             &chars,
             chunks.first().map(String::as_str),
         )
         .await
+        .map(|(kb, offers)| {
+            action_item_offers = offers;
+            kb
+        })
     } else {
         None
     };
@@ -484,6 +578,15 @@ pub(crate) async fn send_resolution_parts(
             }
             Err(err) => return Err(err),
         };
+        if Some(idx) == last_non_empty {
+            ctx.metrics.record_play_event_by(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(usize::from(res.active_party_size)),
+                dnd_telemetry::InputSourceLabel::System,
+                dnd_telemetry::PlayEventLabel::ItemOffered,
+                action_item_offers,
+            );
+        }
         if let Some(id) = delivery_id {
             let _ = storage.mark_delivery_progress(id, part_idx + 1).await;
         }
@@ -687,6 +790,7 @@ pub(crate) async fn send_short_resolution_parts(
             .post_decision
             .as_ref()
             .is_none_or(|d| d.allows_action_keyboard);
+        let mut scene_item_offers = 0u64;
         if !res.is_campaign_finished
             && allows_scene_kb
             && let Some(next) = &res.next_window
@@ -696,16 +800,20 @@ pub(crate) async fn send_short_resolution_parts(
                 .list_characters(&next.campaign_id)
                 .await
                 .unwrap_or_default();
-            if let Some(scene_kb) = crate::scene_controls::published::publish_keyboard(
-                ctx,
-                next,
-                &chars,
-                Some(&post.main_html),
-            )
-            .await
+            if let Some((scene_kb, offers)) =
+                crate::scene_controls::published::publish_keyboard_with_item_count(
+                    ctx,
+                    next,
+                    &chars,
+                    Some(&post.main_html),
+                )
+                .await
             {
                 let reserve_details = usize::from(res.turn_record_id.is_some());
                 let max_scene_rows = 3usize.saturating_sub(rows.len() + reserve_details);
+                if max_scene_rows > 0 {
+                    scene_item_offers = offers;
+                }
                 rows.extend(scene_kb.inline_keyboard.into_iter().take(max_scene_rows));
             }
         }
@@ -750,6 +858,15 @@ pub(crate) async fn send_short_resolution_parts(
         if first_part_recorded && let Some(keyboard) = kb {
             sent_main = Some(sent);
             kb_for_cover = Some(keyboard);
+        }
+        if first_part_recorded {
+            ctx.metrics.record_play_event_by(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(usize::from(res.active_party_size)),
+                dnd_telemetry::InputSourceLabel::System,
+                dnd_telemetry::PlayEventLabel::ItemOffered,
+                scene_item_offers,
+            );
         }
     }
 
@@ -959,9 +1076,19 @@ pub(crate) async fn handle_deleted_topic_fallback(
                 error = %fallback_err,
                 "fallback delivery to General after deleted topic failed; freezing campaign"
             );
-            let _ = storage
+            let closed = storage
                 .close_open_windows_for_campaign(&res.campaign_id)
                 .await;
+            if matches!(closed, Ok(n) if n > 0) {
+                record_campaign_abandoned_once(
+                    storage,
+                    &ctx.metrics,
+                    &res.campaign_id,
+                    dnd_telemetry::PartySizeLabel::from_count(usize::from(res.active_party_size)),
+                    dnd_telemetry::InputSourceLabel::System,
+                )
+                .await;
+            }
             if storage.mark_delivery_dead(delivery_id).await.is_ok() {
                 record_system_event(
                     &ctx.metrics,
@@ -1038,7 +1165,7 @@ pub(crate) async fn deliver_resolution_with_outbox(
                     window_id = %res.window_id.0,
                     "chat gone during delivery, marking chat left: {err}"
                 );
-                let _ = storage.mark_chat_left(target.chat_id.0).await;
+                abandon_chat_and_mark_left(storage, &ctx.metrics, target.chat_id.0).await;
                 if storage.mark_delivery_dead(&delivery_id).await.is_ok() {
                     record_system_event(
                         &ctx.metrics,
@@ -1167,7 +1294,7 @@ pub(crate) async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>,
                         delivery_id = %delivery.id,
                         "chat gone during outbox retry, marking chat left: {err}"
                     );
-                    let _ = storage.mark_chat_left(delivery.chat_id).await;
+                    abandon_chat_and_mark_left(storage, &ctx.metrics, delivery.chat_id).await;
                     if storage.mark_delivery_dead(&delivery.id).await.is_ok() {
                         record_system_event(
                             &ctx.metrics,
@@ -1318,7 +1445,7 @@ pub(crate) async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, 
                 }
             }
             Err(err) if is_chat_gone(&err) => {
-                let _ = storage.mark_chat_left(campaign.telegram_chat_id).await;
+                abandon_chat_and_mark_left(storage, &ctx.metrics, campaign.telegram_chat_id).await;
             }
             Err(err) => {
                 tracing::debug!(
@@ -1777,5 +1904,190 @@ mod delivery_committed_tests {
         record_system_event(&metrics, &test_resolution(), PlayEventLabel::DeliveryFailed);
         let out = metrics.encode_openmetrics();
         assert!(out.contains("event=\"DeliveryFailed\"} 1"));
+    }
+
+    fn test_campaign(id: &str, chat_id: i64) -> Campaign {
+        use dnd_domain::model::{
+            CampaignMode, CampaignSettings, CombatMode, Locale, RulesetKind, TurnNumber,
+            TurnTriggerMode,
+        };
+
+        Campaign {
+            id: CampaignId(id.to_owned()),
+            telegram_chat_id: chat_id,
+            telegram_thread_id: None,
+            name: "Test".into(),
+            settings: CampaignSettings {
+                ruleset: RulesetKind::Srd2014,
+                combat_mode: CombatMode::TheaterOfTheMind,
+                turn_trigger: TurnTriggerMode::Explicit,
+                locale: Locale::Ru,
+                show_en_terms_hint: false,
+                window_preset: dnd_domain::window::WindowPreset::Standard12h,
+                campaign_mode: CampaignMode::Oneshot,
+                tone: CampaignTone::Classic,
+            },
+            owner: UserId(1),
+            members: std::collections::BTreeMap::from([(UserId(1), CampaignRole::Owner)]),
+            turn: TurnNumber(1),
+            version: 0,
+            initiative_order: Vec::new(),
+            active_character: None,
+        }
+    }
+
+    fn test_window(id: &str, campaign_id: &str, status: WindowStatus) -> ActionWindow {
+        ActionWindow {
+            id: WindowId(id.to_owned()),
+            campaign_id: CampaignId(campaign_id.to_owned()),
+            scene_id: "bridge-scene".into(),
+            kind: WindowKind::Action,
+            status,
+            opens_at_ms: 1_000,
+            deadline_ms: 100_000,
+            version: 0,
+            scoreboard_message_id: None,
+            slots: std::collections::BTreeMap::from([(UserId(1), PlayerSlotState::Pending)]),
+            vote: None,
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn abandon_chat_and_supersede_record_campaign_abandoned_at_most_once() {
+        use dnd_storage::Storage as _;
+        use dnd_telemetry::{InputSourceLabel, PartySizeLabel};
+
+        let sqlite = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        sqlite.migrate().await.unwrap();
+        let storage: Arc<dyn dnd_storage::Storage> = Arc::new(sqlite);
+        let camp = test_campaign("camp-abandon-1", -1001);
+        storage.upsert_campaign(&camp).await.unwrap();
+        storage
+            .upsert_window(&test_window(
+                "w-open-1",
+                "camp-abandon-1",
+                WindowStatus::Open,
+            ))
+            .await
+            .unwrap();
+
+        let metrics = Metrics::new("test", "sqlite");
+        tokio::join!(
+            abandon_chat_and_mark_left(&storage, &metrics, -1001),
+            abandon_chat_and_mark_left(&storage, &metrics, -1001),
+            record_campaign_abandoned_once(
+                &storage,
+                &metrics,
+                &camp.id,
+                PartySizeLabel::Solo,
+                InputSourceLabel::System,
+            ),
+        );
+        abandon_chat_and_mark_left(&storage, &metrics, -1001).await;
+
+        let out = metrics.encode_openmetrics();
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("event=\"CampaignAbandoned\""))
+            .collect();
+        assert_eq!(lines.len(), 1, "{out}");
+        assert!(lines[0].ends_with(" 1"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn unfinished_paused_campaign_party_distinguishes_states() {
+        use dnd_domain::event::GameEvent;
+        use dnd_domain::model::CharacterId;
+        use dnd_rules::pregens::{PregenArchetype, build_pregen};
+        use dnd_storage::Storage as _;
+        use dnd_telemetry::PartySizeLabel;
+
+        let sqlite = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        sqlite.migrate().await.unwrap();
+        let storage: Arc<dyn dnd_storage::Storage> = Arc::new(sqlite);
+
+        // (a) Open window -> None.
+        let camp_open = test_campaign("camp-open", -1001);
+        storage.upsert_campaign(&camp_open).await.unwrap();
+        storage
+            .upsert_window(&test_window("w-open", "camp-open", WindowStatus::Open))
+            .await
+            .unwrap();
+        assert!(
+            crate::bot::unfinished_paused_campaign_party(&storage, -1001)
+                .await
+                .is_none()
+        );
+
+        // (b) Closed window + CampaignFinished -> None.
+        storage
+            .close_open_windows_for_campaign(&camp_open.id)
+            .await
+            .unwrap();
+        storage
+            .append_event(
+                &GameEvent::CampaignFinished {
+                    campaign_id: camp_open.id.clone(),
+                    outcome: "win".into(),
+                    summary: "ok".into(),
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert!(
+            crate::bot::unfinished_paused_campaign_party(&storage, -1001)
+                .await
+                .is_none()
+        );
+
+        // (c) Closed window, no CampaignFinished, but TPK (all hp_current <= 0) -> None.
+        let camp_tpk = test_campaign("camp-tpk", -1002);
+        storage.upsert_campaign(&camp_tpk).await.unwrap();
+        storage
+            .upsert_window(&test_window("w-tpk", "camp-tpk", WindowStatus::Closed))
+            .await
+            .unwrap();
+        let mut fallen = build_pregen(
+            PregenArchetype::Fighter,
+            CharacterId("hero-tpk".into()),
+            camp_tpk.id.clone(),
+            UserId(1),
+        );
+        fallen.hp_current = 0;
+        storage.upsert_character(&fallen).await.unwrap();
+        assert!(
+            crate::bot::unfinished_paused_campaign_party(&storage, -1002)
+                .await
+                .is_none()
+        );
+
+        // (d) Closed window, alive hero, no CampaignFinished -> Some((id, Solo)).
+        let camp_paused = test_campaign("camp-paused", -1003);
+        storage.upsert_campaign(&camp_paused).await.unwrap();
+        storage
+            .upsert_window(&test_window(
+                "w-paused",
+                "camp-paused",
+                WindowStatus::Closed,
+            ))
+            .await
+            .unwrap();
+        let mut alive = build_pregen(
+            PregenArchetype::Fighter,
+            CharacterId("hero-alive".into()),
+            camp_paused.id.clone(),
+            UserId(1),
+        );
+        alive.hp_current = 10;
+        storage.upsert_character(&alive).await.unwrap();
+        assert_eq!(
+            crate::bot::unfinished_paused_campaign_party(&storage, -1003).await,
+            Some((camp_paused.id, PartySizeLabel::Solo))
+        );
     }
 }

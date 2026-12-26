@@ -132,6 +132,22 @@ pub fn build_shared_scene_keyboard_from_state(
     build_shared_scene_keyboard(window, is_campaign_finished, &partitioned)
 }
 
+fn count_personal_more_item_offers(more_actions: &[SceneAction], actor: UserId) -> u64 {
+    let self_plan_prefix = format!("plan:{}:", actor.0);
+    u64::try_from(
+        more_actions
+            .iter()
+            .filter(|act| {
+                (act.allowed_users.is_empty() || act.allowed_users.contains(&actor))
+                    && !(act.category == SceneActionCategory::AllyPlan
+                        && act.source_id.starts_with(&self_plan_prefix))
+                    && act.requires_item.is_some()
+            })
+            .count(),
+    )
+    .unwrap_or(0)
+}
+
 /// Builds the personal «Еще» drawer keyboard (items, support, party plan, back).
 #[must_use]
 pub fn build_personal_more_menu(
@@ -549,6 +565,7 @@ pub(crate) async fn handle_scene_callback(
         let input = scene_input_from_state(&window, &characters);
         let actions = build_scene_actions(&input);
         let part = partition_scene_actions(input.urgent_defense_action, actions);
+        let item_offers = count_personal_more_item_offers(&part.more_menu, user);
         let kb = build_personal_more_menu(&window.id.0, &part.more_menu, user);
         let html = "<b>Дополнительные действия</b>\nВыберите вариант или откройте план отряда.";
         if is_private_dm {
@@ -569,10 +586,28 @@ pub(crate) async fn handle_scene_callback(
                 )
                 .await;
                 if edit_res.is_ok() {
+                    ctx.metrics.record_play_event_by(
+                        dnd_telemetry::GameModeLabel::D20,
+                        crate::active_party_size(&window),
+                        dnd_telemetry::InputSourceLabel::Callback,
+                        dnd_telemetry::PlayEventLabel::ItemOffered,
+                        item_offers,
+                    );
                     return;
                 }
             }
-            let _ = send_text_html(bot, &ctx.metrics, target, html, Some(kb)).await;
+            if send_text_html(bot, &ctx.metrics, target, html, Some(kb))
+                .await
+                .is_ok()
+            {
+                ctx.metrics.record_play_event_by(
+                    dnd_telemetry::GameModeLabel::D20,
+                    crate::active_party_size(&window),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::ItemOffered,
+                    item_offers,
+                );
+            }
         } else {
             let uid_u64 = user.0.cast_unsigned();
             let private_html = PrivateHtml::new(html.to_string());
@@ -601,6 +636,13 @@ pub(crate) async fn handle_scene_callback(
                             bot.answer_callback_query(q.id.clone()).send(),
                         )
                         .await;
+                        ctx.metrics.record_play_event_by(
+                            dnd_telemetry::GameModeLabel::D20,
+                            crate::active_party_size(&window),
+                            dnd_telemetry::InputSourceLabel::Callback,
+                            dnd_telemetry::PlayEventLabel::ItemOffered,
+                            item_offers,
+                        );
                         return;
                     }
                     EphemeralEditOutcome::Transient => {
@@ -660,6 +702,13 @@ pub(crate) async fn handle_scene_callback(
                     uid_u64,
                     EphemeralPanelKind::SceneMenu,
                     new_eph,
+                );
+                ctx.metrics.record_play_event_by(
+                    dnd_telemetry::GameModeLabel::D20,
+                    crate::active_party_size(&window),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::ItemOffered,
+                    item_offers,
                 );
             }
             if let Some(fb_msg) = fb_msg {
@@ -1003,5 +1052,52 @@ mod tests {
                 .flatten()
                 .all(|b| !b.text.starts_with("Помочь:"))
         );
+    }
+
+    #[test]
+    fn count_personal_more_item_offers_filters_by_actor_and_item() {
+        let base = SceneAction {
+            id: "base".into(),
+            label: "Осмотреться".into(),
+            category: SceneActionCategory::PrimaryPath,
+            effect_tag: "scout".into(),
+            source_id: "src:1".into(),
+            allowed_users: Vec::new(),
+            fallback_path: None,
+            one_shot: false,
+            no_risk: false,
+            urgent_defense: false,
+            condition_version: 1,
+            price_label: None,
+            expires_after_window: false,
+            action_text: "Осматриваюсь".into(),
+            requires_item: None,
+            requires_min_charges: 0,
+            requires_spirit_present: false,
+            quick_check: None,
+        };
+        let mut own_item = base.clone();
+        own_item.id = "own_potion".into();
+        own_item.allowed_users = vec![UserId(7)];
+        own_item.requires_item = Some("potion".into());
+
+        let mut other_item = base.clone();
+        other_item.id = "other_potion".into();
+        other_item.allowed_users = vec![UserId(99)];
+        other_item.requires_item = Some("potion".into());
+
+        let mut own_plan_item = base.clone();
+        own_plan_item.id = "own_plan".into();
+        own_plan_item.category = SceneActionCategory::AllyPlan;
+        own_plan_item.source_id = "plan:7:1".into();
+        own_plan_item.requires_item = Some("rope".into());
+
+        let actions = vec![base, own_item, other_item, own_plan_item];
+        // User 7 sees own_item only (own_plan_item excluded as self-plan, other_item excluded by owner).
+        assert_eq!(count_personal_more_item_offers(&actions, UserId(7)), 1);
+        // User 42 sees the shared AllyPlan item only.
+        assert_eq!(count_personal_more_item_offers(&actions, UserId(42)), 1);
+        // User 99 sees other_item and the shared AllyPlan item.
+        assert_eq!(count_personal_more_item_offers(&actions, UserId(99)), 2);
     }
 }

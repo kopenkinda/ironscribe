@@ -390,12 +390,12 @@ fn add_public_lead(input: &mut SceneActionInput, entry: &EpistemicEntry) {
     });
 }
 
-pub(crate) async fn publish_keyboard(
+pub(crate) async fn publish_keyboard_with_item_count(
     ctx: &BotContext,
     window: &ActionWindow,
     party: &[CharacterSheet],
     public_html: Option<&str>,
-) -> Option<InlineKeyboardMarkup> {
+) -> Option<(InlineKeyboardMarkup, u64)> {
     if window.kind != WindowKind::Action
         || window.status != WindowStatus::Open
         || now_ms() >= window.deadline_ms
@@ -464,7 +464,24 @@ pub(crate) async fn publish_keyboard(
             format!("{MORE_PREFIX}{token}"),
         )]);
     }
-    Some(InlineKeyboardMarkup::new(rows))
+    let item_offers = count_item_actions(&menu.actions[..menu.shared_count]);
+    Some((InlineKeyboardMarkup::new(rows), item_offers))
+}
+
+pub(crate) fn count_item_actions(actions: &[SceneAction]) -> u64 {
+    u64::try_from(actions.iter().filter(|a| a.requires_item.is_some()).count()).unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) async fn publish_keyboard(
+    ctx: &BotContext,
+    window: &ActionWindow,
+    party: &[CharacterSheet],
+    public_html: Option<&str>,
+) -> Option<InlineKeyboardMarkup> {
+    publish_keyboard_with_item_count(ctx, window, party, public_html)
+        .await
+        .map(|(kb, _)| kb)
 }
 
 fn can_use(action: &SceneAction, user: UserId, input: &SceneActionInput) -> bool {
@@ -659,6 +676,7 @@ pub(super) async fn handle_callback(
                 .map(|(index, action)| vec![button(&fresh_token, index, action)])
                 .collect::<Vec<_>>(),
         );
+        let item_offers = count_item_actions(&fresh_menu.actions);
         if target.chat_id.0 < 0 {
             let sent = bot
                 .send_ephemeral_message(
@@ -688,6 +706,13 @@ pub(super) async fn handle_callback(
             };
             if delivered {
                 answer_toast(bot, ctx, q, "", false).await;
+                ctx.metrics.record_play_event_by(
+                    dnd_telemetry::GameModeLabel::D20,
+                    crate::active_party_size(&window),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::ItemOffered,
+                    item_offers,
+                );
             } else if let Ok(sent) = send_text_html_reply(
                 bot,
                 &ctx.metrics,
@@ -699,10 +724,17 @@ pub(super) async fn handle_callback(
             .await
             {
                 crate::bot::schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+                ctx.metrics.record_play_event_by(
+                    dnd_telemetry::GameModeLabel::D20,
+                    crate::active_party_size(&window),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::ItemOffered,
+                    item_offers,
+                );
             }
         } else {
             answer_toast(bot, ctx, q, "Дополнительные действия", false).await;
-            let _ = send_text_html_reply(
+            if send_text_html_reply(
                 bot,
                 &ctx.metrics,
                 target,
@@ -710,7 +742,17 @@ pub(super) async fn handle_callback(
                 Some(kb),
                 Some(msg.id),
             )
-            .await;
+            .await
+            .is_ok()
+            {
+                ctx.metrics.record_play_event_by(
+                    dnd_telemetry::GameModeLabel::D20,
+                    crate::active_party_size(&window),
+                    dnd_telemetry::InputSourceLabel::Callback,
+                    dnd_telemetry::PlayEventLabel::ItemOffered,
+                    item_offers,
+                );
+            }
         }
     }
     true
