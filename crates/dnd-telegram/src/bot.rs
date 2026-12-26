@@ -591,6 +591,35 @@ pub(crate) const fn should_record_slot_started(
     !is_edit && !existing_msg && action_rev == 1
 }
 
+pub(crate) async fn unfinished_paused_campaign_party(
+    storage: &Arc<dyn dnd_storage::Storage>,
+    chat_id: i64,
+) -> Option<(CampaignId, dnd_telemetry::PartySizeLabel)> {
+    let prev = storage.get_campaign_by_chat(chat_id).await.ok()??;
+    if storage.get_open_window(&prev.id).await.ok()?.is_some() {
+        return None;
+    }
+    let recent = storage.list_recent_events(&prev.id, 50).await.ok()?;
+    if recent.iter().any(|ev| {
+        matches!(
+            ev.event,
+            dnd_domain::event::GameEvent::CampaignFinished { .. }
+        )
+    }) {
+        return None;
+    }
+    if let Ok(chars) = storage.list_characters(&prev.id).await
+        && !chars.is_empty()
+        && chars.iter().all(|c| c.hp_current <= 0)
+    {
+        return None;
+    }
+    Some((
+        prev.id,
+        dnd_telemetry::PartySizeLabel::from_count(prev.members.len()),
+    ))
+}
+
 const fn cmd_label(cmd: &Command) -> CommandLabel {
     match cmd {
         Command::Start(_) => CommandLabel::Start,
@@ -1524,6 +1553,8 @@ async fn cmd_new_oneshot(
                 let progress =
                     GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now).await;
                 let mode = parse_oneshot_mode(&theme_arg);
+                let prev_unfinished =
+                    unfinished_paused_campaign_party(&bg_ctx.coordinator.storage, chat_id).await;
                 let result = Box::pin(bg_ctx.coordinator.start_oneshot_with_length_and_tone(
                     chat_id,
                     target.thread_id_i32(),
@@ -1540,6 +1571,18 @@ async fn cmd_new_oneshot(
                 }
                 match result {
                     Ok((campaign, window)) => {
+                        if let Some((prev_id, prev_party)) = prev_unfinished
+                            && prev_id != campaign.id
+                        {
+                            crate::delivery::record_campaign_abandoned_once(
+                                &bg_ctx.coordinator.storage,
+                                &bg_ctx.metrics,
+                                &prev_id,
+                                prev_party,
+                                dnd_telemetry::InputSourceLabel::System,
+                            )
+                            .await;
+                        }
                         bg_ctx.metrics.record_play_event(
                             dnd_telemetry::GameModeLabel::D20,
                             dnd_telemetry::PartySizeLabel::from_count(window.slots.len()),
@@ -1607,6 +1650,7 @@ async fn cmd_new_oneshot(
         cmd_guard.mark_ok();
         return Ok(());
     }
+    let prev_unfinished = unfinished_paused_campaign_party(&ctx.coordinator.storage, chat_id).await;
     let result = Box::pin(ctx.coordinator.start_oneshot_with_mode(
         chat_id,
         target.thread_id_i32(),
@@ -1618,6 +1662,18 @@ async fn cmd_new_oneshot(
     .await;
     match result {
         Ok((campaign, window)) => {
+            if let Some((prev_id, prev_party)) = prev_unfinished
+                && prev_id != campaign.id
+            {
+                crate::delivery::record_campaign_abandoned_once(
+                    &ctx.coordinator.storage,
+                    &ctx.metrics,
+                    &prev_id,
+                    prev_party,
+                    dnd_telemetry::InputSourceLabel::System,
+                )
+                .await;
+            }
             ctx.metrics.record_play_event(
                 dnd_telemetry::GameModeLabel::D20,
                 dnd_telemetry::PartySizeLabel::from_count(window.slots.len()),
@@ -1985,7 +2041,7 @@ async fn cmd_campaign_party(
                 dnd_telemetry::GameModeLabel::D20,
                 dnd_telemetry::PartySizeLabel::from_count(campaign.members.len()),
                 dnd_telemetry::InputSourceLabel::TextReply,
-                dnd_telemetry::PlayEventLabel::CampaignPaused,
+                dnd_telemetry::PlayEventLabel::PlayerPaused,
             );
             let sent = send_plain(
                 bot,
@@ -3154,6 +3210,8 @@ async fn handle_v012_callback(
                 let progress =
                     GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now_ms())
                         .await;
+                let prev_unfinished =
+                    unfinished_paused_campaign_party(&bg_ctx.coordinator.storage, chat_id).await;
                 let res = Box::pin(bg_ctx.coordinator.start_oneshot_with_length_and_tone(
                     chat_id,
                     thread_id,
@@ -3172,6 +3230,18 @@ async fn handle_v012_callback(
                 }
                 match res {
                     Ok((camp, win)) => {
+                        if let Some((prev_id, prev_party)) = prev_unfinished
+                            && prev_id != camp.id
+                        {
+                            crate::delivery::record_campaign_abandoned_once(
+                                &bg_ctx.coordinator.storage,
+                                &bg_ctx.metrics,
+                                &prev_id,
+                                prev_party,
+                                dnd_telemetry::InputSourceLabel::System,
+                            )
+                            .await;
+                        }
                         bg_ctx.metrics.record_play_event(
                             dnd_telemetry::GameModeLabel::D20,
                             dnd_telemetry::PartySizeLabel::from_count(win.slots.len()),
@@ -3610,6 +3680,14 @@ async fn handle_ui_token_callback(
                                 .await;
                         let (tone, theme_rest) = CampaignTone::parse_prefix_ru(&requested_arg);
                         let mode = parse_oneshot_mode(theme_rest);
+                        let old_party = bg_ctx
+                            .coordinator
+                            .storage
+                            .get_campaign(&prev_campaign_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|c| dnd_telemetry::PartySizeLabel::from_count(c.members.len()));
                         let replace_res =
                             Box::pin(bg_ctx.coordinator.replace_oneshot_with_mode_and_tone(
                                 chat.0,
@@ -3627,6 +3705,22 @@ async fn handle_ui_token_callback(
                         }
                         match replace_res {
                             Ok((campaign, window)) => {
+                                if let Some(prev_party) = old_party {
+                                    crate::delivery::record_campaign_abandoned_once(
+                                        &bg_ctx.coordinator.storage,
+                                        &bg_ctx.metrics,
+                                        &prev_campaign_id,
+                                        prev_party,
+                                        dnd_telemetry::InputSourceLabel::Callback,
+                                    )
+                                    .await;
+                                }
+                                bg_ctx.metrics.record_play_event(
+                                    dnd_telemetry::GameModeLabel::D20,
+                                    dnd_telemetry::PartySizeLabel::from_count(window.slots.len()),
+                                    dnd_telemetry::InputSourceLabel::System,
+                                    dnd_telemetry::PlayEventLabel::CampaignStarted,
+                                );
                                 if let Err(err) = send_started_oneshot(
                                     &bg_bot,
                                     target,
@@ -3676,6 +3770,14 @@ async fn handle_ui_token_callback(
             }
             let (tone, theme_rest) = CampaignTone::parse_prefix_ru(&requested_arg);
             let mode = parse_oneshot_mode(theme_rest);
+            let old_party = ctx
+                .coordinator
+                .storage
+                .get_campaign(&cb.campaign_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| dnd_telemetry::PartySizeLabel::from_count(c.members.len()));
             let (campaign, window) = try_or_report!(
                 Box::pin(ctx.coordinator.replace_oneshot_with_mode_and_tone(
                     chat.0,
@@ -3691,6 +3793,22 @@ async fn handle_ui_token_callback(
                 bot,
                 target,
                 ctx
+            );
+            if let Some(prev_party) = old_party {
+                crate::delivery::record_campaign_abandoned_once(
+                    &ctx.coordinator.storage,
+                    &ctx.metrics,
+                    &cb.campaign_id,
+                    prev_party,
+                    dnd_telemetry::InputSourceLabel::Callback,
+                )
+                .await;
+            }
+            ctx.metrics.record_play_event(
+                dnd_telemetry::GameModeLabel::D20,
+                dnd_telemetry::PartySizeLabel::from_count(window.slots.len()),
+                dnd_telemetry::InputSourceLabel::System,
+                dnd_telemetry::PlayEventLabel::CampaignStarted,
             );
             send_started_oneshot(bot, target, ctx, &campaign, &window, is_private_cb, now).await?;
         }
@@ -4214,11 +4332,12 @@ async fn handle_my_chat_member_inner(
             .storage
             .upsert_bot_chat(update.chat.id.0, chat_type_str, chat_title, "left", now)
             .await;
-        let _ = ctx
-            .coordinator
-            .storage
-            .mark_chat_left(update.chat.id.0)
-            .await;
+        crate::delivery::abandon_chat_and_mark_left(
+            &ctx.coordinator.storage,
+            &ctx.metrics,
+            update.chat.id.0,
+        )
+        .await;
         log_biz_event(
             "bot_removed_from_chat",
             update.chat.id.0,

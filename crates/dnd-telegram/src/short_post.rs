@@ -123,9 +123,9 @@ impl ShortPostKind {
         match self {
             Self::Start => dnd_telemetry::PostKindLabel::Start,
             Self::LocationEntry => dnd_telemetry::PostKindLabel::LocationEntry,
-            Self::TurnOutcome | Self::Reward | Self::Rest => {
-                dnd_telemetry::PostKindLabel::TurnOutcome
-            }
+            Self::TurnOutcome => dnd_telemetry::PostKindLabel::TurnOutcome,
+            Self::Reward => dnd_telemetry::PostKindLabel::Reward,
+            Self::Rest => dnd_telemetry::PostKindLabel::Rest,
             Self::UrgentCombat => dnd_telemetry::PostKindLabel::UrgentCombat,
             Self::Twist => dnd_telemetry::PostKindLabel::Twist,
             Self::Vote => dnd_telemetry::PostKindLabel::Vote,
@@ -3784,5 +3784,21 @@ mod tests {
         sheet.hook_note = Some("Обещал семьям вернуть учеников гильдии.".into());
         let card = crate::render::format_hero_card(&sheet);
         assert!(card.contains("Связь с завязкой: Обещал семьям вернуть учеников гильдии."));
+    }
+
+    #[test]
+    fn reward_rest_and_turn_outcome_map_to_distinct_post_kinds() {
+        assert_eq!(
+            ShortPostKind::TurnOutcome.telemetry_label(),
+            dnd_telemetry::PostKindLabel::TurnOutcome
+        );
+        assert_eq!(
+            ShortPostKind::Reward.telemetry_label(),
+            dnd_telemetry::PostKindLabel::Reward
+        );
+        assert_eq!(
+            ShortPostKind::Rest.telemetry_label(),
+            dnd_telemetry::PostKindLabel::Rest
+        );
     }
 }

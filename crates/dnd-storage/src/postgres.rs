@@ -1585,6 +1585,23 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    async fn insert_ui_callback_if_absent(&self, cb: &UiCallback) -> Result<bool> {
+        let res = sqlx::query(
+            "INSERT INTO ui_callbacks (token, campaign_id, user_id, action_kind, payload_json, expires_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (token) DO NOTHING",
+        )
+        .bind(&cb.token)
+        .bind(&cb.campaign_id.0)
+        .bind(cb.user_id.0)
+        .bind(&cb.action_kind)
+        .bind(Json(&cb.payload))
+        .bind(to_i64(cb.expires_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>> {
         sqlx::query_as::<_, UiCallbackRow>(
             "SELECT token, campaign_id, user_id, action_kind, payload_json, expires_at_ms

@@ -512,6 +512,9 @@ pub trait Storage: Send + Sync {
         campaign_id: &CampaignId,
     ) -> Result<Option<EpisodeSummary>>;
     async fn put_ui_callback(&self, cb: &UiCallback) -> Result<()>;
+    /// Atomically inserts `cb` only if `cb.token` does not already exist.
+    /// Returns `true` if inserted, `false` if a row with the same token already existed.
+    async fn insert_ui_callback_if_absent(&self, cb: &UiCallback) -> Result<bool>;
     async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>>;
     async fn consume_ui_callback(
         &self,

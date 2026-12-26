@@ -299,7 +299,8 @@ pub async fn announce_current_release(
                 }
                 Err(err) => {
                     if is_chat_gone(&err) {
-                        let _ = storage.mark_chat_left(chat_id).await;
+                        crate::delivery::abandon_chat_and_mark_left(&storage, &metrics, chat_id)
+                            .await;
                     }
                     warn!(
                         chat_id = dnd_telemetry::redact_chat_id_for_log(chat_id),
