@@ -6,7 +6,7 @@
 
 Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels. Original idea by Nikita Tarasov (e1ementar); landing design by Dmitrii Kopenkin (kopenkinda); contributors include Nikita Tarasov and Dmitrii Kopenkin.
 
-### Verified facts (v0.17.2, 2026-12-26)
+### Verified facts (v0.18.0, 2026-12-26)
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
@@ -20,11 +20,14 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - After two consecutive turns in the same non-combat scene, the game moves the party forward with bridge narration; vote scenes, active multi-step scene tracks, and LLM outage fallbacks are exempt.
 - Outside Brutal tone, a single enemy hit cannot drop a full-HP hero straight to 0 HP (the hero stays at 1 HP); hero critical hits and boss phase-2 transitions cancel the enemy counter-attack for that turn.
 - Opt-in illustrated scenes (openings and milestones) via `/illustrations [on|off|default]` (up to 4 covers per adventure). `default` is on for `LIVE_ILLUSTRATED_CHAT_IDS` (groups and DMs) and `ILLUSTRATED_CHAT_IDS` (groups only), and off everywhere else. Background AI covers need both `LIVE_ILLUSTRATED_CHAT_IDS` and `LLM_MODEL_IMAGE`; without the model, those chats get reviewed local covers.
-- Privacy-safe `ironscribe_play_*` OpenMetrics aggregates track the play funnel, post budget, and photo outcomes without per-user data.
+- Privacy-safe `ironscribe_play_*` OpenMetrics aggregates track the play funnel, post budget, and photo outcomes without per-user data. Zero-PII `GET /metrics.json` exposes health flags, runtime counters, play funnel totals, and business stats, and flat JSON logs under `target="ironscribe::play"` keep a durable event trail.
+- Test chats marked via `TEST_CHAT_IDS` (or `--test-chat-ids`) are flagged `is_test` and excluded from `organic_*` business stats.
+- `/start` and `/new_oneshot` offer instant starter buttons that launch a ready-made oneshot with no generation wait; pressing one while a campaign is active redirects to the current scene instead of starting a duplicate.
+- In groups, a non-member who replies to an active turn or taps a scene button receives a join card queued for `/cleanup` (45s per-chat cooldown), and paused members see a `/resume` hint.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players act by replying directly to scenes in groups (or in DMs) and see stakes before rolling, or tap a preset scene button for an instant roll. Paused members never stall the turn.
 
-### Non-goals in v0.17.2
+### Non-goals in v0.18.0
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.

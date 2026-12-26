@@ -4,6 +4,33 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-26
+
+### Для пользователей
+
+- На стартовой карточке `/start` и в `/new_oneshot` появились кнопки готового ваншота, которые запускают сюжет сразу, без ожидания генерации. Если в чате уже идет приключение, кнопка переносит к активной сцене вместо запуска второго.
+- В группе новый участник, который ответил реплаем на активный ход или нажал кнопку под сценой, получает карточку вступления с выбором героя в одно касание (бот передает ее в автоуборку служебных сообщений `/cleanup`). Участникам на паузе бот подскажет команду `/resume`.
+- На ходах длиной 12 и 24 часа приходит одно мягкое напоминание через 20 минут после старта, если часть отряда уже готова, или через 45 минут, если никто еще не подал заявку. Оно заменяет прежнее напоминание за час до срока. Ходы на 2 часа сохраняют напоминание за час до срока.
+
+### Added
+
+- `PlayEventLabel::{PlayerPaused, CampaignAbandoned, ItemOffered}` (counting delivered item-button impressions, not unique offers) and `PostKindLabel::{Reward, Rest}` in `dnd-telemetry`, with player pause separated from campaign pause, abandoned campaign tracking, and outbox-idempotent finale/milestone telemetry (#98, #60).
+- Rules specification `docs/proposals/002-baiki-rules-spec.md` for the upcoming Baiki mode (design document only, not playable yet) (#86, #43, @e1ementar).
+- Migration `0016_v018_telemetry_and_hygiene.sql` for SQLite and PostgreSQL adding `is_test` on `bot_chats`, an idempotent historical `turns_count` repair using `SUM(CASE WHEN c.turn > 1 THEN c.turn - 1 ELSE 0 END)`, and closure of zombie open/closing action windows for left/kicked chats (#99, #60).
+- `--test-chat-ids` / `TEST_CHAT_IDS` startup declarative sync (`set_chat_is_test` UPDATE-only, `clear_all_test_chats`, `is_test` preserved in `upsert_bot_chat` and ORed across `migrate_chat`), `is_test` on `BotChatRecord`, `CampaignStatRow`, and `LlmUsageRecord`, and `BusinessStats` fields `organic_active_chats`, `test_active_chats`, `organic_chats_active_24h`, `organic_chats_active_7d`, `organic_chats_zero_turns`, `organic_campaigns`, and `organic_resolved_turns` (#99, #60).
+- Zero-PII `GET /metrics.json` (HTTP 200, numeric `0|1` health flags, `business_stats_age_s`, `business` returning null on DB outage with empty cache, lock-free runtime counters, `play_funnel` totals) for Zabbix or HTTP JSON agents (#99, #60).
+- Durable flat JSON logging under `target="ironscribe::play"` with `event="play_stage"` (`stage`/`duration_ms`/`mode`/`party_size`), `event="play_event"` (`play_event`/`count`/`mode`/`party_size`/`source`), `event="post_budget"` (`kind`/`outcome`/`mode`), `event="photo_outcome"` (`source`/`reason`/`mode`), plus `trace_id` and `span_id` (#99, #60).
+- Grafana overview dashboard updates adding `Organic Active` and `Test Chats` stat panels, `is_test` columns in the chats, recent campaigns, and LLM usage tables, and a `Play Funnel & Stage Durations` row with p50/p90 stage timings (#60).
+- Image LLM telemetry with `stage="image"`, `InstrumentedImageGenerator`, `llm.image` span, `estimate_image_cost_micros` (`39_000` micro-USD on ok), `ImageGenRequest.chat_id`, and a dropped extra `usage_tx` clone when live illustrations are disabled (#99, #60).
+- Instant 0s starter oneshot launch with «Быстрый старт» (`fmt:0:c`) added to welcome keyboard Row 1 alongside «Свое приключение» (`info:new`), a «Готовый ваншот (без ожидания)» (`fmt:0:<tone>`) Row 3 in `adventure_format_keyboard_with_tone` when the theme is empty, and `CB_PREFIX_FORMAT` checking the active campaign and open window before quota/generation so unfinished paused campaigns stay protected when clicked from an old `/start` card (#99, #60).
+- 1-tap group join where non-members in group chats replying to an active turn or tapping scene buttons receive a join card queued for `/cleanup` (45s per-chat cooldown), paused members see a `/resume` hint, and anonymous senders remain rejected first (#99, #60).
+- Early warm reminders on long windows (longer than `2 * REMINDER_HORIZON_MS`, i.e. 12h/24h turns) sending one reminder via `mark_window_reminded` 20 minutes after `opens_at_ms` when at least one player is ready, or 45 minutes when nobody has acted yet, while 2h windows keep the 1-hour deadline reminder (#99, #60).
+
+### Changed
+
+- Switched Telegram polling to `teloxide::update_listeners::polling_default` (10s long-poll under the 17s `tg-raw` client timeout plus `delete_webhook`) with `LoggingPollingErrorHandler` (`target="ironscribe::tg"`, URL/token-free error class, `ironscribe_tg_polling_errors` consecutive streak), tagged LLM fallback warnings (`target="ironscribe::llm"`, `event="llm_fallback"`), removed the outer `#[tracing::instrument]` on `handle_action_inner` (tracing only after guards pass), detached `turn.resolve` via `parent: None` + `follows_from`, and added `tg.api` spans in `observe_tg` (#99, #60).
+- Extracted static `DM_STATIC_SYSTEM_PREFIX` at byte 0 of `dm_system_prompt` (~9.8 KB UTF-8) for provider prefix caching and added a conservative `model_supports_reasoning_effort` denylist in `OpenAiCompatibleProvider` that skips `reasoning_effort` and `max_tokens` inflation for image, embedding, whisper, tts, gpt-4o, gpt-4-turbo, gpt-3.5, gemini-1.5, and gemini-2.0-flash-lite models (#99, #60).
+
 ## [0.17.2] - 2026-12-26
 
 ### Для пользователей
