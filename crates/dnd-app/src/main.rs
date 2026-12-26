@@ -128,6 +128,14 @@ struct Cli {
     #[arg(long, env = "ILLUSTRATED_CHAT_IDS", allow_hyphen_values = true)]
     illustrated_chat_ids: Option<String>,
 
+    /// Comma-separated Telegram chat IDs that opt into background live AI cover generation.
+    #[arg(long, env = "LIVE_ILLUSTRATED_CHAT_IDS", allow_hyphen_values = true)]
+    live_illustrated_chat_ids: Option<String>,
+
+    /// Optional OpenAI-compatible image model for `LIVE_ILLUSTRATED_CHAT_IDS` (e.g. `gemini-2.5-flash-image`).
+    #[arg(long, env = "LLM_MODEL_IMAGE")]
+    llm_model_image: Option<String>,
+
     /// Enable opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` with automatic HTML fallback
     #[arg(
         long,
@@ -219,8 +227,8 @@ struct Cli {
     healthcheck: bool,
 }
 
-/// Parses `ILLUSTRATED_CHAT_IDS`: comma-separated i64 group ids, empties skipped.
-fn parse_illustrated_chat_ids(raw: Option<&str>) -> Result<Vec<i64>> {
+/// Parses a comma-separated list of i64 Telegram chat ids, skipping empties.
+fn parse_chat_id_list(var_name: &str, raw: Option<&str>) -> Result<Vec<i64>> {
     let mut ids = Vec::new();
     let Some(raw) = raw else {
         return Ok(ids);
@@ -231,13 +239,16 @@ fn parse_illustrated_chat_ids(raw: Option<&str>) -> Result<Vec<i64>> {
             continue;
         }
         let id = item.parse::<i64>().map_err(|error| {
-            anyhow::anyhow!(
-                "invalid ILLUSTRATED_CHAT_IDS entry {item:?} at position {position}: {error}"
-            )
+            anyhow::anyhow!("invalid {var_name} entry {item:?} at position {position}: {error}")
         })?;
         ids.push(id);
     }
     Ok(ids)
+}
+
+/// Parses `ILLUSTRATED_CHAT_IDS`: comma-separated i64 group ids, empties skipped.
+fn parse_illustrated_chat_ids(raw: Option<&str>) -> Result<Vec<i64>> {
+    parse_chat_id_list("ILLUSTRATED_CHAT_IDS", raw)
 }
 
 impl fmt::Debug for Cli {
@@ -1308,6 +1319,8 @@ fn classify_llm_error_kind(err: &LlmError) -> &'static str {
         LlmError::Truncated(_) => "truncated",
         LlmError::InvalidResponse(raw) if raw.contains("429") => "rate_limit",
         LlmError::InvalidResponse(_) => "invalid_response",
+        LlmError::ImageRejected { status: 429, .. } => "rate_limit",
+        LlmError::ImageRejected { .. } => "image_rejected",
         LlmError::Http {
             kind: HttpFailureKind::Timeout,
             ..
@@ -1321,7 +1334,7 @@ fn classify_llm_error_kind(err: &LlmError) -> &'static str {
 }
 
 struct InstrumentedLlmProvider {
-    inner: OpenAiCompatibleProvider,
+    inner: Arc<OpenAiCompatibleProvider>,
     metrics: Arc<Metrics>,
     usage_tx: mpsc::Sender<LlmUsageRecord>,
 }
@@ -1628,15 +1641,15 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
     let usage_handle = spawn_usage_aggregator(storage.clone(), usage_rx);
     let storage_for_close = storage.clone();
 
-    let raw_llm = OpenAiCompatibleProvider::new(OpenAiConfig {
+    let raw_llm = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig {
         base_url: cli.llm_base_url,
         api_key: llm_api_key,
         allow_private_urls: cli.llm_allow_private_urls,
         timeout_secs: 120,
         proxy_url: llm_proxy,
-    })?;
+    })?);
     let default_llm: Arc<dyn LlmProvider> = Arc::new(InstrumentedLlmProvider {
-        inner: raw_llm,
+        inner: raw_llm.clone(),
         metrics: metrics.clone(),
         usage_tx,
     });
@@ -1737,15 +1750,36 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
             );
         }
     }
-    let ctx = Arc::new(
-        BotContext::new(coordinator, metrics)
-            .with_donate_url(cli.donate_url)
-            .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
-            .with_monetization(monetization)
-            .with_short_delivery_enabled(cli.short_delivery_enabled)
-            .with_illustrated_chats(illustrated_chat_ids)
-            .with_rich_messages_enabled(cli.rich_messages_enabled),
-    );
+    let live_illustrated_chat_ids = parse_chat_id_list(
+        "LIVE_ILLUSTRATED_CHAT_IDS",
+        cli.live_illustrated_chat_ids.as_deref(),
+    )?;
+    let llm_model_image = cli
+        .llm_model_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut ctx = BotContext::new(coordinator, metrics)
+        .with_donate_url(cli.donate_url)
+        .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
+        .with_monetization(monetization)
+        .with_short_delivery_enabled(cli.short_delivery_enabled)
+        .with_illustrated_chats(illustrated_chat_ids)
+        .with_rich_messages_enabled(cli.rich_messages_enabled);
+    if let Some(image_model) = llm_model_image
+        && !live_illustrated_chat_ids.is_empty()
+    {
+        info!(
+            chats = live_illustrated_chat_ids.len(),
+            model = %image_model,
+            "Enabling background live AI scene illustrations for allowlisted chats"
+        );
+        ctx = ctx
+            .with_live_illustrated_chats(live_illustrated_chat_ids)
+            .with_image_generator(raw_llm, image_model);
+    }
+    let ctx = Arc::new(ctx);
 
     info!("Starting Telegram long polling + deadline sweeper");
     // `run_polling` owns `ctx` (which holds the last `usage_tx` via `coordinator`/`llm`),

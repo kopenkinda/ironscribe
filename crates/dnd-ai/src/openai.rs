@@ -9,12 +9,18 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{
-    CompletionRequest, CompletionResponse, HttpFailureKind, LlmError, LlmProvider, ProviderKind,
-    ToolCall, ToolChoice,
+    CompletionRequest, CompletionResponse, GeneratedImage, HttpFailureKind, ImageGenRequest,
+    ImageGenerator, LlmError, LlmProvider, ProviderKind, ToolCall, ToolChoice,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_SUCCESS_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_GENERATED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const IMAGE_REQUEST_TIMEOUT_SECS: u64 = 25;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 #[derive(Clone)]
 pub struct OpenAiConfig {
@@ -347,6 +353,12 @@ impl OpenAiCompatibleProvider {
         self.base
             .join("chat/completions")
             .map_err(|e| LlmError::InvalidResponse(format!("bad endpoint url: {e}")))
+    }
+
+    fn image_endpoint(&self) -> Result<reqwest::Url, LlmError> {
+        self.base
+            .join("images/generations")
+            .map_err(|e| LlmError::InvalidResponse(format!("bad image endpoint url: {e}")))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1023,6 +1035,159 @@ fn parse_chat_completion(parsed: ChatCompletionsResponse) -> Result<CompletionRe
     })
 }
 
+#[derive(Deserialize)]
+struct ImageGenerationResponse {
+    data: Vec<ImageGenerationItem>,
+}
+
+#[derive(Deserialize)]
+struct ImageGenerationItem {
+    b64_json: String,
+}
+
+fn classify_generated_image(bytes: &[u8]) -> Result<(&'static str, &'static str), LlmError> {
+    if bytes.is_empty() || bytes.len() > MAX_GENERATED_IMAGE_BYTES {
+        return Err(LlmError::InvalidResponse(format!(
+            "generated image size {} outside 1..={MAX_GENERATED_IMAGE_BYTES}",
+            bytes.len()
+        )));
+    }
+    if bytes.starts_with(&PNG_MAGIC) {
+        Ok(("image/png", "scene-cover.png"))
+    } else if bytes.starts_with(&JPEG_MAGIC) {
+        Ok(("image/jpeg", "scene-cover.jpg"))
+    } else {
+        Err(LlmError::InvalidResponse(
+            "unsupported generated image format".into(),
+        ))
+    }
+}
+
+fn summarize_image_error_body(raw_text: &str) -> String {
+    const MAX_DIAG_CHARS: usize = 160;
+    fn collapse_and_cap(s: &str, cap: usize) -> String {
+        let redacted = redact_secrets_in_text(s);
+        let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.chars().take(cap).collect()
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_text)
+        && let Some(err_obj) = val.get("error").and_then(serde_json::Value::as_object)
+    {
+        let mut parts = Vec::new();
+        for key in ["code", "status", "type", "param"] {
+            if let Some(v) = err_obj.get(key) {
+                let text = match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                if let Some(t) = text
+                    && !t.trim().is_empty()
+                {
+                    parts.push(format!("{key}={}", t.trim()));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return collapse_and_cap(&parts.join(", "), MAX_DIAG_CHARS);
+        }
+        if let Some(msg) = err_obj.get("message").and_then(serde_json::Value::as_str) {
+            return collapse_and_cap(msg, MAX_DIAG_CHARS);
+        }
+    }
+    collapse_and_cap(raw_text, MAX_DIAG_CHARS)
+}
+
+#[async_trait]
+impl ImageGenerator for OpenAiCompatibleProvider {
+    async fn generate_image(&self, request: ImageGenRequest) -> Result<GeneratedImage, LlmError> {
+        let url = self.image_endpoint()?;
+        let mut include_size = true;
+        let resp = loop {
+            let mut body = serde_json::json!({
+                "model": request.model,
+                "prompt": request.prompt,
+                "response_format": "b64_json",
+                "n": 1,
+            });
+            if include_size {
+                body["size"] = serde_json::Value::String("1536x1024".to_owned());
+            }
+            let resp = self
+                .client
+                .post(url.clone())
+                .timeout(Duration::from_secs(IMAGE_REQUEST_TIMEOUT_SECS))
+                .bearer_auth(self.config.api_key.expose_secret())
+                .json(&body)
+                .send()
+                .await
+                .map_err(LlmError::from_reqwest)?;
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
+            }
+            let raw_text = read_error_body(resp).await;
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && include_size
+                && raw_text.to_ascii_lowercase().contains("size")
+            {
+                include_size = false;
+                continue;
+            }
+            let message = summarize_image_error_body(&raw_text);
+            if is_billing_or_quota_error(status, &raw_text) {
+                return Err(LlmError::BillingExhausted(format!("{status}: {message}")));
+            }
+            return Err(LlmError::ImageRejected {
+                status: status.as_u16(),
+                message,
+            });
+        };
+
+        let raw_bytes = match read_capped_bytes(resp, MAX_IMAGE_RESPONSE_BYTES).await {
+            Ok(b) => b,
+            Err(ReadBodyError::TooLarge) => {
+                return Err(LlmError::response_too_large(MAX_IMAGE_RESPONSE_BYTES));
+            }
+            Err(ReadBodyError::Timeout(msg)) => {
+                return Err(LlmError::Http {
+                    kind: HttpFailureKind::Timeout,
+                    kind_label: "timeout",
+                    message: msg,
+                });
+            }
+            Err(ReadBodyError::Transport(msg)) => {
+                return Err(LlmError::Http {
+                    kind: HttpFailureKind::Transport,
+                    kind_label: "transport",
+                    message: msg,
+                });
+            }
+        };
+        let parsed: ImageGenerationResponse = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            LlmError::InvalidResponse(format!(
+                "malformed image generation JSON: {:?} at line {} col {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })?;
+        let first =
+            parsed.data.into_iter().next().ok_or_else(|| {
+                LlmError::InvalidResponse("image generation returned no data".into())
+            })?;
+        let decoded = STANDARD
+            .decode(first.b64_json.trim())
+            .map_err(|e| LlmError::InvalidResponse(format!("invalid image base64: {e}")))?;
+        let (mime_type, file_name) = classify_generated_image(&decoded)?;
+        Ok(GeneratedImage {
+            bytes: decoded,
+            mime_type,
+            file_name,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,6 +1515,236 @@ mod tests {
             }
             other => panic!("expected Transport, got {other:?}"),
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn image_generator_handles_png_size_retry_and_rejects_bad_magic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tiny_png = STANDARD.encode([
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ]);
+        let png_body = format!(r#"{{"data":[{{"b64_json":"{tiny_png}"}}]}}"#);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let png_body = png_body.clone();
+            async move {
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&req[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = if n == 0 {
+                        let msg = r#"{"error":{"message":"unsupported size parameter"}}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{msg}",
+                            msg.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{png_body}",
+                            png_body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+        let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test-key".into(),
+            allow_private_urls: true,
+            timeout_secs: 5,
+            proxy_url: None,
+        })
+        .unwrap();
+        let img = provider
+            .generate_image(ImageGenRequest {
+                model: "fixture-image".into(),
+                prompt: "Harbor tavern".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.file_name, "scene-cover.png");
+        assert!(img.bytes.starts_with(&PNG_MAGIC));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+
+        let bad_b64 = STANDARD.encode(b"<html>not an image</html>");
+        let bad_body = format!(r#"{{"data":[{{"b64_json":"{bad_b64}"}}]}}"#);
+        let (addr, server) = spawn_loopback_server(move |mut stream| {
+            let bad_body = bad_body.clone();
+            async move {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{bad_body}",
+                    bad_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        })
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test-key".into(),
+            allow_private_urls: true,
+            timeout_secs: 5,
+            proxy_url: None,
+        })
+        .unwrap();
+        let err = provider
+            .generate_image(ImageGenRequest {
+                model: "fixture-image".into(),
+                prompt: "Harbor tavern".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::InvalidResponse(_)), "{err:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn image_generator_classifies_http_errors_and_redacts_malformed_json() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // 1. Non-size HTTP 400 -> ImageRejected (unbilled) with compact structured fields only.
+        let body_400 = r#"{"error":{"code":"invalid_request","param":"prompt","message":"echoed SECRET_PROMPT_SENTINEL_XYZ"}}"#;
+        let (addr, server) = spawn_loopback_server(move |mut stream| async move {
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body_400}",
+                body_400.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test-key".into(),
+            allow_private_urls: true,
+            timeout_secs: 5,
+            proxy_url: None,
+        })
+        .unwrap();
+        let err = provider
+            .generate_image(ImageGenRequest {
+                model: "fixture-image".into(),
+                prompt: "Harbor".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.is_definitely_unbilled(), "{err:?}");
+        match err {
+            LlmError::ImageRejected { status, message } => {
+                assert_eq!(status, 400);
+                assert!(message.contains("code=invalid_request"), "{message}");
+                assert!(message.contains("param=prompt"), "{message}");
+                assert!(!message.contains("SECRET_PROMPT_SENTINEL_XYZ"), "{message}");
+            }
+            other => panic!("expected ImageRejected, got {other:?}"),
+        }
+        server.await.unwrap();
+
+        // 2. HTTP 502 -> ImageRejected (NOT definitely unbilled).
+        let body_502 = "upstream gateway failure";
+        let (addr, server) = spawn_loopback_server(move |mut stream| async move {
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body_502}",
+                body_502.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test-key".into(),
+            allow_private_urls: true,
+            timeout_secs: 5,
+            proxy_url: None,
+        })
+        .unwrap();
+        let err = provider
+            .generate_image(ImageGenRequest {
+                model: "fixture-image".into(),
+                prompt: "Harbor".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(!err.is_definitely_unbilled(), "{err:?}");
+        assert!(
+            matches!(err, LlmError::ImageRejected { status: 502, .. }),
+            "{err:?}"
+        );
+        server.await.unwrap();
+
+        // 3. Malformed JSON -> content-free serde error without body sentinel.
+        let bad_json = r#"{"data":[{"b64_json":"BODY_SENTINEL_DO_NOT_LEAK"#;
+        let (addr, server) = spawn_loopback_server(move |mut stream| async move {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{bad_json}",
+                bad_json.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test-key".into(),
+            allow_private_urls: true,
+            timeout_secs: 5,
+            proxy_url: None,
+        })
+        .unwrap();
+        let err = provider
+            .generate_image(ImageGenRequest {
+                model: "fixture-image".into(),
+                prompt: "Harbor".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(!err.is_definitely_unbilled(), "{err:?}");
+        let msg = err.to_string();
+        assert!(!msg.contains("BODY_SENTINEL_DO_NOT_LEAK"), "{msg}");
+        assert!(msg.contains("line"), "{msg}");
         server.await.unwrap();
     }
 }

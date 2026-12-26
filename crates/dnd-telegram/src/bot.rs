@@ -159,6 +159,7 @@ const DEAD_OUTBOX_ALERT_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 pub(crate) struct TaskDrain {
     tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+    cancel: CancellationToken,
 }
 
 impl TaskDrain {
@@ -167,7 +168,17 @@ impl TaskDrain {
         Self {
             tx: std::sync::Mutex::new(Some(tx)),
             rx: Mutex::new(Some(rx)),
+            cancel: CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
     }
 
     pub(crate) fn spawn<F>(&self, fut: F)
@@ -182,6 +193,7 @@ impl TaskDrain {
     }
 
     async fn close_and_wait(&self, max_wait: Duration) {
+        self.cancel.cancel();
         if let Ok(mut g) = self.tx.lock() {
             g.take();
         }
@@ -227,7 +239,7 @@ pub struct BotContext {
     pub monetization: crate::v012::MonetizationConfig,
     /// Global switch for compact v0.13.0 short delivery (`SHORT_DELIVERY_ENABLED`).
     pub short_delivery_enabled: bool,
-    pub(crate) illustrations: crate::illustrations::IllustrationCatalog,
+    pub(crate) illustrations: Arc<crate::illustrations::IllustrationCatalog>,
     /// Opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` (`RICH_MESSAGES_ENABLED`).
     pub rich_messages_enabled: bool,
     last_billing_alert_ms: AtomicU64,
@@ -253,7 +265,7 @@ impl BotContext {
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
             short_delivery_enabled: true,
-            illustrations: crate::illustrations::IllustrationCatalog::default(),
+            illustrations: Arc::new(crate::illustrations::IllustrationCatalog::default()),
             rich_messages_enabled: false,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
@@ -268,7 +280,43 @@ impl BotContext {
 
     #[must_use]
     pub fn with_illustrated_chats(mut self, chats: Vec<i64>) -> Self {
-        self.illustrations.chats = chats.into_iter().collect();
+        let mut catalog = crate::illustrations::IllustrationCatalog::default();
+        catalog.chats = chats.into_iter().collect();
+        catalog
+            .live_chats
+            .clone_from(&self.illustrations.live_chats);
+        catalog
+            .image_generator
+            .clone_from(&self.illustrations.image_generator);
+        self.illustrations = Arc::new(catalog);
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_illustrated_chats(mut self, chats: Vec<i64>) -> Self {
+        let mut catalog = crate::illustrations::IllustrationCatalog::default();
+        catalog.chats.clone_from(&self.illustrations.chats);
+        catalog.live_chats = chats.into_iter().collect();
+        catalog
+            .image_generator
+            .clone_from(&self.illustrations.image_generator);
+        self.illustrations = Arc::new(catalog);
+        self
+    }
+
+    #[must_use]
+    pub fn with_image_generator(
+        mut self,
+        generator: Arc<dyn dnd_ai::provider::ImageGenerator>,
+        model: String,
+    ) -> Self {
+        let mut catalog = crate::illustrations::IllustrationCatalog::default();
+        catalog.chats.clone_from(&self.illustrations.chats);
+        catalog
+            .live_chats
+            .clone_from(&self.illustrations.live_chats);
+        catalog.image_generator = Some((generator, model));
+        self.illustrations = Arc::new(catalog);
         self
     }
 
@@ -1281,7 +1329,10 @@ async fn cmd_info_and_settings(
                     try_or_report!(storage.get_chat_settings(chat_id).await, bot, target, ctx);
                 let enabled = match settings.illustrations_enabled {
                     Some(v) => v,
-                    None => !is_private && ctx.illustrations.chats.contains(&chat_id),
+                    None => {
+                        ctx.illustrations.live_chats.contains(&chat_id)
+                            || (!is_private && ctx.illustrations.chats.contains(&chat_id))
+                    }
                 };
                 let state = if enabled {
                     "включены"
@@ -1293,10 +1344,19 @@ async fn cmd_info_and_settings(
                 } else {
                     "по умолчанию"
                 };
+                let live_note = if ctx.illustrations.is_live_chat(chat_id) {
+                    if enabled {
+                        ", живая генерация включена"
+                    } else {
+                        ", живая генерация на паузе"
+                    }
+                } else {
+                    ""
+                };
                 let short_delivery_off =
                     !ctx.short_delivery_enabled || !settings.short_delivery_enabled;
                 let text = format!(
-                    "Иллюстрации сейчас {state} ({source}, до 4 на приключение). Управление командой /illustrations on, off или default.{}",
+                    "Иллюстрации сейчас {state} ({source}, до 4 на приключение{live_note}). Управление командой /illustrations on, off или default.{}",
                     if short_delivery_off {
                         " Сейчас короткая подача выключена, поэтому обложки не показываются (/brief on)."
                     } else {
@@ -4318,8 +4378,10 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
         .build();
     let shutdown_token = dispatcher.shutdown_token();
     let cancel_watch = cancel.clone();
+    let tasks_cancel = ctx.tasks.cancel_token();
     tokio::spawn(async move {
         cancel_watch.cancelled().await;
+        tasks_cancel.cancel();
         tracing::info!("shutting down Telegram dispatcher");
         if let Ok(fut) = shutdown_token.shutdown() {
             let _ = tokio::time::timeout(Duration::from_secs(15), fut).await;

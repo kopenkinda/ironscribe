@@ -3,12 +3,17 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use crate::provider::{CompletionRequest, CompletionResponse, LlmError, LlmProvider, ProviderKind};
+use crate::provider::{
+    CompletionRequest, CompletionResponse, GeneratedImage, ImageGenRequest, ImageGenerator,
+    LlmError, LlmProvider, ProviderKind,
+};
 
 /// Deterministic in-memory LLM provider for tests.
 pub struct MockLlmProvider {
     responses: Mutex<VecDeque<CompletionResponse>>,
     recorded: Mutex<Vec<CompletionRequest>>,
+    image_responses: Mutex<VecDeque<Result<GeneratedImage, String>>>,
+    recorded_images: Mutex<Vec<ImageGenRequest>>,
     kind: ProviderKind,
 }
 
@@ -18,6 +23,8 @@ impl MockLlmProvider {
         Self {
             responses: Mutex::new(VecDeque::from(responses)),
             recorded: Mutex::new(Vec::new()),
+            image_responses: Mutex::new(VecDeque::new()),
+            recorded_images: Mutex::new(Vec::new()),
             kind: ProviderKind::OpenAiCompatible,
         }
     }
@@ -37,6 +44,47 @@ impl MockLlmProvider {
             .lock()
             .expect("mock poisoned")
             .push_back(response);
+    }
+
+    pub fn push_image_ok(&self, image: GeneratedImage) {
+        self.image_responses
+            .lock()
+            .expect("mock poisoned")
+            .push_back(Ok(image));
+    }
+
+    pub fn push_image_err(&self, message: impl Into<String>) {
+        self.image_responses
+            .lock()
+            .expect("mock poisoned")
+            .push_back(Err(message.into()));
+    }
+
+    #[must_use]
+    pub fn recorded_image_requests(&self) -> Vec<ImageGenRequest> {
+        self.recorded_images.lock().expect("mock poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl ImageGenerator for MockLlmProvider {
+    async fn generate_image(&self, request: ImageGenRequest) -> Result<GeneratedImage, LlmError> {
+        self.recorded_images
+            .lock()
+            .expect("mock poisoned")
+            .push(request);
+        match self
+            .image_responses
+            .lock()
+            .expect("mock poisoned")
+            .pop_front()
+        {
+            Some(Ok(img)) => Ok(img),
+            Some(Err(msg)) => Err(LlmError::InvalidResponse(msg)),
+            None => Err(LlmError::InvalidResponse(
+                "MockLlmProvider: image response queue exhausted".into(),
+            )),
+        }
     }
 }
 
