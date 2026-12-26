@@ -24,11 +24,11 @@ Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely 
 - Optional disabled-by-default Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption with SSRF protection).
 - Dual storage backends for SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN), plus dual-stack observability (`/metrics` OpenMetrics with the privacy-safe `ironscribe_play_*` play funnel, Grafana panels for `p90` latency, `/healthz`, fail-closed `/admin/stats`, OTLP traces for Tempo, JSON logs for Loki, GlitchTip/Sentry, and Grafana dashboards in `deploy/grafana/`).
 
-## Non-goals in v0.17.0
+## Non-goals in v0.17.1
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.
-- No live AI image generation inside chats (reviewed local covers are opt-in via `/illustrations`).
+- No open-for-all or player-prompted AI image generation in chats (background AI scene covers run only in operator-allowlisted `LIVE_ILLUSTRATED_CHAT_IDS` when `LLM_MODEL_IMAGE` is set, capped at 4 covers per adventure; other chats can enable reviewed local covers via `/illustrations`).
 - No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
 - No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
@@ -74,7 +74,7 @@ set -a && source .env && set +a
 - `/export` sends heroes, episode summary, and narrative chronicle as a Markdown file.
 - `/cleanup [seconds | off]` configures automatic deletion of service messages (group admins).
 - `/brief [on|off]` switches between compact single-card turn posts (with an inline button for paginated ephemeral or DM turn details) and full multi-chunk narrative posts.
-- `/illustrations [on|off|default]` opts this chat in or out of reviewed covers (group admins in groups, any member in DMs; `default` falls back to `ILLUSTRATED_CHAT_IDS` in groups and stays off in DMs; up to 4 reviewed covers per adventure, works with `/brief on`).
+- `/illustrations [on|off|default]` opts this chat in or out of scene covers (group admins in groups, any member in DMs). `default` is on for `LIVE_ILLUSTRATED_CHAT_IDS` (groups and DMs) and `ILLUSTRATED_CHAT_IDS` (groups only), and off everywhere else. Background AI covers need both `LIVE_ILLUSTRATED_CHAT_IDS` and `LLM_MODEL_IMAGE`; without the model, those chats get reviewed local covers. Up to 4 covers per adventure, works with `/brief on`.
 - `/topic` binds the active party to the current Forum Topic.
 - `/tags on|off` enables or disables opt-in role tags for group members and restores prior tags after the finale (group admins; requires the tag-management permission for the bot).
 - `/donate`, `/paysupport`, and `/terms` cover optional Telegram Stars (`XTR`) support, payment help, and terms; `/refund` handles admin refunds (all disabled by default).

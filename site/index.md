@@ -2,7 +2,7 @@
 
 An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.
 
-Version 0.17.0, released 2026-12-26. Source repository at https://github.com/websanya/ironscribe.
+Version 0.17.1, released 2026-12-26. Source repository at https://github.com/websanya/ironscribe.
 
 ## Talk all you like. The bot waits.
 

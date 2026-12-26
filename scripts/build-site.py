@@ -26,7 +26,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.17.0"
+VERSION = "0.17.1"
 RELEASE_DATE = "2026-12-26"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
@@ -792,7 +792,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Freeform replies show stakes before rolling, while preset scene buttons run instant 1-tap Rust CSPRNG checks with a compact roll card, including an urgent boss-telegraph dodge button.
 - After two consecutive turns in the same non-combat scene, the game moves the party forward with bridge narration; vote scenes, active multi-step scene tracks, and LLM outage fallbacks are exempt.
 - Outside Brutal tone, a single enemy hit cannot drop a full-HP hero straight to 0 HP (the hero stays at 1 HP); hero critical hits and boss phase-2 transitions cancel the enemy counter-attack for that turn.
-- Opt-in illustrated scenes (openings and milestones) via `/illustrations [on|off|default]` (chat-level switch, up to 4 reviewed covers per adventure; `default` falls back to `ILLUSTRATED_CHAT_IDS` in groups and stays off in DMs).
+- Opt-in illustrated scenes (openings and milestones) via `/illustrations [on|off|default]` (up to 4 covers per adventure). `default` is on for `LIVE_ILLUSTRATED_CHAT_IDS` (groups and DMs) and `ILLUSTRATED_CHAT_IDS` (groups only), and off everywhere else. Background AI covers need both `LIVE_ILLUSTRATED_CHAT_IDS` and `LLM_MODEL_IMAGE`; without the model, those chats get reviewed local covers.
 - Privacy-safe `ironscribe_play_*` OpenMetrics aggregates track the play funnel, post budget, and photo outcomes without per-user data.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players act by replying directly to scenes in groups (or in DMs) and see stakes before rolling, or tap a preset scene button for an instant roll. Paused members never stall the turn.
@@ -801,7 +801,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.
-- No live AI image generation inside chats (reviewed local covers are opt-in via /illustrations).
+- No open-for-all or player-prompted AI image generation in chats (background AI scene covers run only in operator-allowlisted `LIVE_ILLUSTRATED_CHAT_IDS` when `LLM_MODEL_IMAGE` is set, capped at 4 covers per adventure; other chats can enable reviewed local covers via `/illustrations`).
 - No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
 - No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 

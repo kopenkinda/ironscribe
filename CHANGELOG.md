@@ -4,6 +4,30 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-12-26
+
+### Для пользователей
+
+- В чатах, где администратор сервера включил живые обложки сцен, бот теперь рисует свежие иллюстрации в фоне (до 4 на приключение) и не задерживает отправку хода. Если генерация не сработает, вместо нее подставится подходящая встроенная обложка.
+- Цветные кнопки действий под сценой сохраняют свое оформление после появления обложки, а на карточках наград теперь тоже появляются обложки.
+- На странице проекта список участников переехал в основную часть страницы, а в подвале остались автор идеи и дизайнер.
+
+### Added
+
+- Opt-in background live AI scene illustration generation gated strictly to operator-allowlisted `LIVE_ILLUSTRATED_CHAT_IDS` when `LLM_MODEL_IMAGE` is set, leaving all other chats on static covers with zero extra image API calls (#94).
+- `ImageGenerator` trait, `ImageGenRequest`, `GeneratedImage`, `LlmError::ImageRejected`, `LlmError::is_definitely_unbilled()`, and `build_public_cover_prompt` (tag-only HTML stripping and guillemet delimiters around player-visible text only) in `crates/dnd-ai/src/provider.rs`, plus `OpenAiCompatibleProvider` implementation calling `POST images/generations` with a `25s` timeout, one-time retry without `size` on HTTP `400`, `12 MiB` raw response cap, `8 MiB` decoded PNG/JPEG magic check, compact structured error summaries, and content-free `serde_json` error formatting (#94).
+- `LiveAi` and `GenerationError` photo telemetry labels in `dnd-telemetry`, `TaskDrain::cancel_token()` for shutdown-aware background cover tasks, and `LLM_MODEL_IMAGE` live cover support in `scripts/playtest.py` and `crates/dnd-engine/examples/playtest.rs` with loopback fixture tests in `scripts/test-playtest.py` (#94).
+
+### Changed
+
+- Split static-catalog `INLINE_COVER_TIMEOUT` (`2s`) from background `LIVE_UPLOAD_TIMEOUT` (`12s`) with concurrency limit 2, `STYLE_RESTORE_TIMEOUT` (`3s`), and a single bounded `RetryAfter` upload retry (`<= 5s`) (#94).
+- Moved the landing page contributors list into `<main>` while keeping fixed idea and design credits in `<footer>` (#93).
+
+### Fixed
+
+- Added `ShortPostKind::Reward` to scene and milestone captions and restored Bot API 10.5 colored/disabled button styles via `editMessageReplyMarkup` after `editMessageMedia`, including on ambiguous `Timeout` or `NetworkError` outcomes when the window is still active (#94).
+- Replaced boolean window checks with three-valued `WindowView` (`Live`, `Gone`, `Unknown`) so `Closing` windows and transient storage errors never strip active buttons, avoided `resolution.narration` fallback on empty scene intros, skipped generation on `AlreadyClaimed`, kept slots consumed after `Ok(img)` or ambiguous generation failures, and passed atomic `slot_cap` (`3` for non-milestones, `4` for milestones) into `try_claim_campaign_illustration` (#94).
+
 ## [0.17.0] - 2026-12-26
 
 ### Для пользователей
